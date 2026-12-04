@@ -1,0 +1,4 @@
+# Local development and test dependencies (install: pip install -r requirements-dev.txt)
+-r requirements.txt
+httpx==0.25.2
+pytest==9.1.1
