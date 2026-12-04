@@ -7,14 +7,47 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from models import WebsiteEnquiry
+from schemas.public_membership_plans import (
+    PublicMembershipPlanFamily,
+    PublicMembershipPlanOption,
+    PublicMembershipPlansResponse,
+)
 from schemas.website_enquiry import (
     WebsiteEnquiryCreateRequest,
     WebsiteEnquiryCreateResponse,
 )
+from services.subscription_service import SubscriptionService
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/public", tags=["Public"])
+
+
+@router.get("/membership-plans", response_model=PublicMembershipPlansResponse)
+def get_public_membership_plans(db: Session = Depends(get_db)) -> PublicMembershipPlansResponse:
+    """Anonymous read-only catalog of active membership plan prices for the marketing site."""
+    catalog = SubscriptionService(db).get_plan_catalog()
+    families = [
+        PublicMembershipPlanFamily(
+            family=family.family,
+            description=family.description,
+            includes=family.includes,
+            options=[
+                PublicMembershipPlanOption(
+                    variant=option.variant,
+                    duration_months=option.duration_months,
+                    duration_label=option.duration_label,
+                    base_price=option.base_price,
+                    tax_percent=option.tax_percent,
+                    tax_amount=option.tax_amount,
+                    total_price=option.total_price,
+                )
+                for option in family.options
+            ],
+        )
+        for family in catalog
+    ]
+    return PublicMembershipPlansResponse(message="Membership plans", data=families)
 
 
 @router.post(
