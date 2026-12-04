@@ -2,7 +2,7 @@
 Google Places API (New) — Place Details reviews for public marketing.
 
 Policy (see Google Places API policies):
-- Do not persist or cache review content server-side.
+- Do not persist or cache review content server-side (HTTP responses use Cache-Control: no-store).
 - Request only required fields; Places returns at most five review entries.
 - Google may order displayed reviews by relevance; not a complete history.
 """

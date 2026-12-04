@@ -24,11 +24,22 @@ def _clear_google_places_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_google_reviews_unconfigured() -> None:
     response = client.get("/api/public/google-reviews")
     assert response.status_code == 200
+    cache_control = response.headers.get("cache-control", "")
+    assert "no-store" in cache_control
     body = response.json()
     assert body["status"] == "unconfigured"
     assert body["reviews"] == []
     assert body["average_rating"] is None
     assert body["total_rating_count"] is None
+    assert "google_places_api_key" not in body
+    assert body.get("message", "").count("=") == 0  # no secret key material in payload
+
+
+def test_google_reviews_response_no_store_header() -> None:
+    response = client.get("/api/public/google-reviews")
+    assert response.status_code == 200
+    assert "no-store" in response.headers.get("cache-control", "").lower()
+    assert response.headers.get("pragma") == "no-cache"
 
 
 def test_google_reviews_maps_successful_place_details(monkeypatch: pytest.MonkeyPatch) -> None:
