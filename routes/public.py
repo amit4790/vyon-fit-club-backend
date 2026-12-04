@@ -3,15 +3,18 @@
 import logging
 
 from fastapi import APIRouter, Depends, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from database import get_db
 from models import WebsiteEnquiry
+from schemas.public_google_reviews import PublicGoogleReviewsResponse
 from schemas.public_membership_plans import (
     PublicMembershipPlanFamily,
     PublicMembershipPlanOption,
     PublicMembershipPlansResponse,
 )
+from services.google_places_reviews_service import GooglePlacesReviewsService
 from schemas.website_enquiry import (
     WebsiteEnquiryCreateRequest,
     WebsiteEnquiryCreateResponse,
@@ -21,6 +24,33 @@ from services.subscription_service import SubscriptionService
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/public", tags=["Public"])
+
+_google_places_reviews_service = GooglePlacesReviewsService()
+
+
+_GOOGLE_REVIEWS_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Pragma": "no-cache",
+}
+
+
+@router.get(
+    "/google-reviews",
+    response_model=PublicGoogleReviewsResponse,
+    response_class=JSONResponse,
+)
+def get_public_google_reviews() -> JSONResponse:
+    """
+    Live Google Maps reviews via Places API (New).
+
+    Fetched on each request — not cached or stored. Places returns at most five
+    review entries (ordered by relevance, not full history).
+    """
+    payload = _google_places_reviews_service.fetch_public_reviews()
+    return JSONResponse(
+        content=payload.model_dump(),
+        headers=_GOOGLE_REVIEWS_NO_STORE_HEADERS,
+    )
 
 
 @router.get("/membership-plans", response_model=PublicMembershipPlansResponse)
