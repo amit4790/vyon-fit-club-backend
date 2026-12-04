@@ -7,11 +7,13 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from models import WebsiteEnquiry
+from schemas.public_google_reviews import PublicGoogleReviewsResponse
 from schemas.public_membership_plans import (
     PublicMembershipPlanFamily,
     PublicMembershipPlanOption,
     PublicMembershipPlansResponse,
 )
+from services.google_places_reviews_service import GooglePlacesReviewsService
 from schemas.website_enquiry import (
     WebsiteEnquiryCreateRequest,
     WebsiteEnquiryCreateResponse,
@@ -21,6 +23,19 @@ from services.subscription_service import SubscriptionService
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/public", tags=["Public"])
+
+_google_places_reviews_service = GooglePlacesReviewsService()
+
+
+@router.get("/google-reviews", response_model=PublicGoogleReviewsResponse)
+def get_public_google_reviews() -> PublicGoogleReviewsResponse:
+    """
+    Live Google Maps reviews via Places API (New).
+
+    Fetched on each request — not cached or stored. Places returns at most five
+    review entries (ordered by relevance, not full history).
+    """
+    return _google_places_reviews_service.fetch_public_reviews()
 
 
 @router.get("/membership-plans", response_model=PublicMembershipPlansResponse)

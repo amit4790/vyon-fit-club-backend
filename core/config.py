@@ -67,6 +67,11 @@ class Settings(BaseSettings):
     # Daily: sync-expired-memberships. Monthly: purge-attendance.
     cron_secret: str = ""
 
+    # Google Places API (New) — public marketing reviews (server-side only; never expose key)
+    google_places_api_key: str = ""
+    google_places_place_id: str = ""
+    google_places_request_timeout_seconds: float = 10.0
+
     # Production administrator bootstrap settings
     super_admin_email: str = "admin@vyonfitclub.com"
     super_admin_name: str = "VYON Administrator"
