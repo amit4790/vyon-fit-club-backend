@@ -357,6 +357,9 @@ class MembershipLifecycleService:
             raise InvalidLifecycleTransitionError("Only paused subscriptions can resume")
         if subscription.remaining_days is None or subscription.remaining_days <= 0:
             subscription.status = STATUS_EXPIRED
+            subscription.resume_after_subscription_id = None
+            subscription.paused_at = None
+            subscription.remaining_days = None
             return
 
         remaining = int(subscription.remaining_days)

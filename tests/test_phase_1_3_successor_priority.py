@@ -33,6 +33,13 @@ def _stub_side_effects(monkeypatch):
     monkeypatch.setattr(SubscriptionService, "sync_expired_subscriptions", lambda self: None)
 
 
+def _assert_expired_pause_metadata_cleared(row: MembershipSubscription) -> None:
+    assert row.status == STATUS_EXPIRED
+    assert row.resume_after_subscription_id is None
+    assert row.paused_at is None
+    assert row.remaining_days is None
+
+
 def _active_count(db: Session, member_id: int) -> int:
     return int(
         db.execute(
@@ -85,6 +92,74 @@ def _paid_sub(
     if created_at is not None:
         row.created_at = created_at
     return row
+
+
+def test_resume_from_pause_zero_remaining_clears_pause_metadata(db: Session):
+    plan = _plan(db)
+    member = _member(db, "9410000012")
+    today = date.today()
+    pred = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=5),
+        end=today - timedelta(days=1),
+        status=STATUS_EXPIRED,
+        duration_value=5,
+    )
+    db.add(pred)
+    db.flush()
+    paused = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=40),
+        end=today - timedelta(days=11),
+        status=STATUS_PAUSED,
+        remaining_days=0,
+        resume_after=pred.id,
+        paused_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    db.add(paused)
+    db.commit()
+    db.refresh(paused)
+
+    MembershipLifecycleService(db).resume_subscription_from_pause(paused, today=today)
+    db.commit()
+    db.refresh(paused)
+    _assert_expired_pause_metadata_cleared(paused)
+
+
+def test_resume_from_pause_none_remaining_clears_pause_metadata(db: Session):
+    plan = _plan(db)
+    member = _member(db, "9410000013")
+    today = date.today()
+    pred = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=5),
+        end=today - timedelta(days=1),
+        status=STATUS_EXPIRED,
+        duration_value=5,
+    )
+    db.add(pred)
+    db.flush()
+    paused = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=40),
+        end=today - timedelta(days=11),
+        status=STATUS_PAUSED,
+        remaining_days=None,
+        resume_after=pred.id,
+        paused_at=datetime(2026, 2, 1, tzinfo=timezone.utc),
+    )
+    db.add(paused)
+    db.commit()
+    db.refresh(paused)
+
+    MembershipLifecycleService(db).resume_subscription_from_pause(paused, today=today)
+    db.commit()
+    db.refresh(paused)
+    _assert_expired_pause_metadata_cleared(paused)
 
 
 def test_convert_basic_pt_renew_pt_expire_resumes_pause_relinks_scheduled(db: Session):
@@ -532,7 +607,7 @@ def test_first_paused_zero_second_resumes_scheduled_waits_on_second(db: Session)
     db.refresh(sched)
 
     assert pred.status == STATUS_EXPIRED
-    assert p1.status == STATUS_EXPIRED
+    _assert_expired_pause_metadata_cleared(p1)
     assert p2.status == STATUS_ACTIVE
     assert sched.status == STATUS_SCHEDULED
     assert sched.resume_after_subscription_id == p2.id
@@ -599,8 +674,8 @@ def test_all_paused_zero_remaining_scheduled_activates(db: Session):
     db.refresh(sched)
 
     assert pred.status == STATUS_EXPIRED
-    assert p1.status == STATUS_EXPIRED
-    assert p2.status == STATUS_EXPIRED
+    _assert_expired_pause_metadata_cleared(p1)
+    _assert_expired_pause_metadata_cleared(p2)
     assert sched.status == STATUS_ACTIVE
     assert _active_count(db, member.id) == 1
 
@@ -651,6 +726,6 @@ def test_zero_remaining_paused_does_not_block_scheduled_activation(db: Session):
     db.refresh(paused)
     db.refresh(sched)
     assert pred.status == STATUS_EXPIRED
-    assert paused.status == STATUS_EXPIRED
+    _assert_expired_pause_metadata_cleared(paused)
     assert sched.status == STATUS_ACTIVE
     assert _active_count(db, member.id) == 1
