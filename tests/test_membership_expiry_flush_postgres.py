@@ -51,6 +51,33 @@ def _normalize_url(url: str) -> str:
     return url.strip().rstrip("/")
 
 
+def _configured_database_urls() -> list[tuple[str, str]]:
+    """(source label, normalized URL) for production-related DB URLs from env and backend/.env."""
+    keys = ("DATABASE_URL_PROD", "DATABASE_URL")
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    for key in keys:
+        sources: list[tuple[str, str | None]] = [
+            (f"process environment variable {key}", os.environ.get(key)),
+        ]
+        env_path = Path(__file__).resolve().parents[1] / ".env"
+        if env_path.is_file():
+            file_env = dotenv_values(env_path)
+            sources.append((f"{key} from backend/.env", file_env.get(key)))
+
+        for label, raw in sources:
+            candidate = _normalize_url(raw or "")
+            if not candidate:
+                continue
+            dedupe = (key, candidate)
+            if dedupe in seen:
+                continue
+            seen.add(dedupe)
+            out.append((label, candidate))
+    return out
+
+
 def _validate_membership_pg_test_url(url: str) -> None:
     if not url.startswith("postgresql"):
         pytest.skip("MEMBERSHIP_PG_TEST_URL must be a postgresql URL")
@@ -62,17 +89,13 @@ def _validate_membership_pg_test_url(url: str) -> None:
             "refusing to run integration tests"
         )
 
-    env_path = Path(__file__).resolve().parents[1] / ".env"
-    if env_path.is_file():
-        env = dotenv_values(env_path)
-        for key in ("DATABASE_URL_PROD", "DATABASE_URL"):
-            candidate = _normalize_url(env.get(key) or "")
-            if not candidate:
-                continue
-            if _normalize_url(url) == candidate:
-                pytest.fail(f"MEMBERSHIP_PG_TEST_URL must not equal {key} from backend/.env")
+    normalized_test = _normalize_url(url)
+    for label, candidate in _configured_database_urls():
+        if normalized_test == candidate:
+            pytest.fail(f"MEMBERSHIP_PG_TEST_URL must not equal {label}")
+        if "DATABASE_URL_PROD" in label:
             candidate_host = (urlparse(candidate).hostname or "").lower()
-            if key == "DATABASE_URL_PROD" and host == candidate_host:
+            if host == candidate_host:
                 pytest.fail(
                     "MEMBERSHIP_PG_TEST_URL must not use the same host as DATABASE_URL_PROD"
                 )
@@ -204,3 +227,28 @@ def test_rejects_production_host_as_pg_test_target():
     prod_like = f"postgresql://user:pass@{PRODUCTION_DB_HOST}/neondb?sslmode=require"
     with pytest.raises(Failed, match="production host"):
         _validate_membership_pg_test_url(prod_like)
+
+
+def test_rejects_pg_test_url_matching_database_url_env(monkeypatch):
+    url = "postgresql://user:pass@disposable-pg.test/vyon_pg_integration"
+    monkeypatch.setenv("DATABASE_URL", url)
+    with pytest.raises(Failed, match="process environment variable DATABASE_URL"):
+        _validate_membership_pg_test_url(url)
+
+
+def test_rejects_pg_test_url_matching_database_url_prod_env(monkeypatch):
+    url = "postgresql://user:pass@disposable-pg.test/vyon_pg_integration_prod"
+    monkeypatch.setenv("DATABASE_URL_PROD", url)
+    with pytest.raises(Failed, match="process environment variable DATABASE_URL_PROD"):
+        _validate_membership_pg_test_url(url)
+
+
+def test_rejects_pg_test_url_sharing_database_url_prod_host_env(monkeypatch):
+    host = "disposable-pg.test"
+    monkeypatch.setenv(
+        "DATABASE_URL_PROD",
+        f"postgresql://user:pass@{host}/production_db?sslmode=require",
+    )
+    test_url = f"postgresql://other:secret@{host}/integration_only?sslmode=require"
+    with pytest.raises(Failed, match="same host as DATABASE_URL_PROD"):
+        _validate_membership_pg_test_url(test_url)
