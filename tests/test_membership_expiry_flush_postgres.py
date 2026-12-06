@@ -1,22 +1,35 @@
 """
 PostgreSQL integration: nightly expiry must flush terminal status before pause resume.
 
-Set MEMBERSHIP_PG_TEST_URL to a disposable Postgres database (not production).
+Uses a dedicated temporary schema (never mutates ``public``).
+
+Requirements to run:
+  - ``MEMBERSHIP_PG_TEST_URL`` — postgresql URL to a **non-production** database
+  - ``MEMBERSHIP_PG_TEST_CONFIRM_DISPOSABLE=yes`` — explicit opt-in
+
+The URL must not match ``DATABASE_URL``, ``DATABASE_URL_PROD``, or the production Neon host.
 """
 
 from __future__ import annotations
 
 import os
+import uuid
 from datetime import date, datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
-from sqlalchemy import create_engine, func, select
+from _pytest.outcomes import Failed
+from dotenv import dotenv_values
+from sqlalchemy import create_engine, event, func, select, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from core.membership_lifecycle import STATUS_ACTIVE, STATUS_EXPIRED, STATUS_PAUSED, end_date_for_remaining_days
 from database import Base
 from models import Invoice, Member, MembershipPlan, MembershipSubscription
+from scripts.prod_lifecycle_reconciliation.constants import PRODUCTION_DB_HOST
 from services.subscription_service import SubscriptionService
 from tests.test_phase_1_3_scheduled_sequencing import _member, _plan
 
@@ -27,55 +40,88 @@ _SUBSCRIPTION_TABLES = [
     Invoice.__table__,
 ]
 
-_PG_URL = (os.environ.get("MEMBERSHIP_PG_TEST_URL") or "").strip()
+_SCHEMA_PREFIX = "membership_expiry_test_"
 
 
-def _paid_sub(
-    *,
-    member_id: int,
-    plan_id: int,
-    start: date,
-    end: date,
-    status: str,
-    remaining_days: int | None = None,
-    resume_after: int | None = None,
-    paused_at: datetime | None = None,
-    duration_value: int = 30,
-) -> MembershipSubscription:
-    return MembershipSubscription(
-        member_id=member_id,
-        plan_id=plan_id,
-        start_date=start,
-        end_date=end,
-        duration_value=duration_value,
-        duration_unit="days",
-        base_price=1000,
-        tax_percent=5,
-        tax_amount=50,
-        total_amount=1050,
-        payment_status="paid",
-        status=status,
-        remaining_days=remaining_days,
-        resume_after_subscription_id=resume_after,
-        paused_at=paused_at,
-    )
+def _pg_test_url() -> str:
+    return (os.environ.get("MEMBERSHIP_PG_TEST_URL") or "").strip()
+
+
+def _normalize_url(url: str) -> str:
+    return url.strip().rstrip("/")
+
+
+def _validate_membership_pg_test_url(url: str) -> None:
+    if not url.startswith("postgresql"):
+        pytest.skip("MEMBERSHIP_PG_TEST_URL must be a postgresql URL")
+
+    host = (urlparse(url).hostname or "").lower()
+    if host == PRODUCTION_DB_HOST.lower():
+        pytest.fail(
+            f"MEMBERSHIP_PG_TEST_URL targets production host {PRODUCTION_DB_HOST!r}; "
+            "refusing to run integration tests"
+        )
+
+    env_path = Path(__file__).resolve().parents[1] / ".env"
+    if env_path.is_file():
+        env = dotenv_values(env_path)
+        for key in ("DATABASE_URL_PROD", "DATABASE_URL"):
+            candidate = _normalize_url(env.get(key) or "")
+            if not candidate:
+                continue
+            if _normalize_url(url) == candidate:
+                pytest.fail(f"MEMBERSHIP_PG_TEST_URL must not equal {key} from backend/.env")
+            candidate_host = (urlparse(candidate).hostname or "").lower()
+            if key == "DATABASE_URL_PROD" and host == candidate_host:
+                pytest.fail(
+                    "MEMBERSHIP_PG_TEST_URL must not use the same host as DATABASE_URL_PROD"
+                )
+
+    confirm = (os.environ.get("MEMBERSHIP_PG_TEST_CONFIRM_DISPOSABLE") or "").strip().lower()
+    if confirm not in ("1", "true", "yes"):
+        pytest.skip(
+            "Set MEMBERSHIP_PG_TEST_CONFIRM_DISPOSABLE=yes to run schema-isolated PostgreSQL tests"
+        )
+
+
+def _create_isolated_pg_session() -> tuple[Session, Engine, str]:
+    """Create engine + session bound to a new temporary schema; caller must tear down."""
+    url = _pg_test_url()
+    _validate_membership_pg_test_url(url)
+    schema_name = f"{_SCHEMA_PREFIX}{uuid.uuid4().hex}"
+
+    engine = create_engine(url, poolclass=NullPool)
+
+    with engine.begin() as conn:
+        conn.execute(text(f"CREATE SCHEMA {schema_name}"))
+
+    @event.listens_for(engine, "connect")
+    def _set_search_path(dbapi_connection, connection_record) -> None:  # noqa: ARG001
+        with dbapi_connection.cursor() as cursor:
+            cursor.execute(f"SET search_path TO {schema_name}")
+
+    with engine.begin() as conn:
+        conn.execute(text(f"SET search_path TO {schema_name}"))
+        Base.metadata.create_all(bind=conn, tables=_SUBSCRIPTION_TABLES)
+
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    return SessionLocal(), engine, schema_name
+
+
+def _drop_isolated_schema(engine: Engine, schema_name: str) -> None:
+    with engine.begin() as conn:
+        conn.execute(text(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
+    engine.dispose()
 
 
 @pytest.fixture()
 def pg_db() -> Session:
-    if not _PG_URL.startswith("postgresql"):
-        pytest.skip("MEMBERSHIP_PG_TEST_URL must be a postgresql URL")
-    engine = create_engine(_PG_URL, poolclass=NullPool)
-    Base.metadata.drop_all(bind=engine, tables=_SUBSCRIPTION_TABLES)
-    Base.metadata.create_all(bind=engine, tables=_SUBSCRIPTION_TABLES)
-    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
-    session = SessionLocal()
+    session, engine, schema_name = _create_isolated_pg_session()
     try:
         yield session
     finally:
         session.close()
-        Base.metadata.drop_all(bind=engine, tables=_SUBSCRIPTION_TABLES)
-        engine.dispose()
+        _drop_isolated_schema(engine, schema_name)
 
 
 @pytest.fixture(autouse=True)
@@ -99,23 +145,37 @@ def test_nightly_expiry_flush_order_postgres(pg_db: Session, monkeypatch):
         type("FixedDate", (), {"today": staticmethod(lambda: run_date)})(),
     )
 
-    pred = _paid_sub(
+    pred = MembershipSubscription(
         member_id=member.id,
         plan_id=plan.id,
-        start=date(2026, 11, 5),
-        end=date(2026, 12, 4),
+        start_date=date(2026, 11, 5),
+        end_date=date(2026, 12, 4),
+        duration_value=30,
+        duration_unit="days",
+        base_price=1000,
+        tax_percent=5,
+        tax_amount=50,
+        total_amount=1050,
+        payment_status="paid",
         status=STATUS_ACTIVE,
     )
     pg_db.add(pred)
     pg_db.flush()
-    paused = _paid_sub(
+    paused = MembershipSubscription(
         member_id=member.id,
         plan_id=plan.id,
-        start=date(2026, 8, 4),
-        end=date(2026, 12, 3),
+        start_date=date(2026, 8, 4),
+        end_date=date(2026, 12, 3),
+        duration_value=30,
+        duration_unit="days",
+        base_price=1000,
+        tax_percent=5,
+        tax_amount=50,
+        total_amount=1050,
+        payment_status="paid",
         status=STATUS_PAUSED,
         remaining_days=remaining,
-        resume_after=pred.id,
+        resume_after_subscription_id=pred.id,
         paused_at=datetime(2026, 11, 27, 7, 11, 18, tzinfo=timezone.utc),
     )
     pg_db.add(paused)
@@ -138,3 +198,9 @@ def test_nightly_expiry_flush_order_postgres(pg_db: Session, monkeypatch):
         ).scalar_one()
     )
     assert active_count == 1
+
+
+def test_rejects_production_host_as_pg_test_target():
+    prod_like = f"postgresql://user:pass@{PRODUCTION_DB_HOST}/neondb?sslmode=require"
+    with pytest.raises(Failed, match="production host"):
+        _validate_membership_pg_test_url(prod_like)
