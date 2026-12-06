@@ -472,6 +472,139 @@ def test_nightly_expiry_retry_is_idempotent_after_pause_relink(db: Session):
     assert _active_count(db, member.id) == 1
 
 
+def test_first_paused_zero_second_resumes_scheduled_waits_on_second(db: Session):
+    plan = _plan(db)
+    member = _member(db, "9410000010")
+    today = date.today()
+    pred = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=5),
+        end=today - timedelta(days=1),
+        status=STATUS_ACTIVE,
+        duration_value=5,
+    )
+    db.add(pred)
+    db.commit()
+    db.refresh(pred)
+
+    p1 = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=90),
+        end=today - timedelta(days=20),
+        status=STATUS_PAUSED,
+        remaining_days=0,
+        resume_after=pred.id,
+        paused_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    p2 = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=60),
+        end=today - timedelta(days=20),
+        status=STATUS_PAUSED,
+        remaining_days=15,
+        resume_after=pred.id,
+        paused_at=datetime(2026, 2, 1, tzinfo=timezone.utc),
+    )
+    sched_start = today - timedelta(days=2)
+    sched = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=sched_start,
+        end=sched_start + timedelta(days=29),
+        status=STATUS_SCHEDULED,
+        resume_after=pred.id,
+        assignment_intent=ASSIGNMENT_INTENT_RENEW,
+    )
+    db.add_all([p1, p2, sched])
+    db.commit()
+    db.refresh(p1)
+    db.refresh(p2)
+    db.refresh(sched)
+
+    MembershipLifecycleService(db).complete_subscription_and_continue(pred, today=today)
+    db.commit()
+    db.refresh(pred)
+    db.refresh(p1)
+    db.refresh(p2)
+    db.refresh(sched)
+
+    assert pred.status == STATUS_EXPIRED
+    assert p1.status == STATUS_EXPIRED
+    assert p2.status == STATUS_ACTIVE
+    assert sched.status == STATUS_SCHEDULED
+    assert sched.resume_after_subscription_id == p2.id
+    assert _active_count(db, member.id) == 1
+
+
+def test_all_paused_zero_remaining_scheduled_activates(db: Session):
+    plan = _plan(db)
+    member = _member(db, "9410000011")
+    today = date.today()
+    pred = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=5),
+        end=today - timedelta(days=1),
+        status=STATUS_ACTIVE,
+        duration_value=5,
+    )
+    db.add(pred)
+    db.commit()
+    db.refresh(pred)
+
+    p1 = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=90),
+        end=today - timedelta(days=20),
+        status=STATUS_PAUSED,
+        remaining_days=0,
+        resume_after=pred.id,
+        paused_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    p2 = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=60),
+        end=today - timedelta(days=20),
+        status=STATUS_PAUSED,
+        remaining_days=0,
+        resume_after=pred.id,
+        paused_at=datetime(2026, 2, 1, tzinfo=timezone.utc),
+    )
+    sched_start = today - timedelta(days=2)
+    sched = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=sched_start,
+        end=sched_start + timedelta(days=29),
+        status=STATUS_SCHEDULED,
+        resume_after=pred.id,
+        assignment_intent=ASSIGNMENT_INTENT_RENEW,
+    )
+    db.add_all([p1, p2, sched])
+    db.commit()
+    db.refresh(p1)
+    db.refresh(p2)
+    db.refresh(sched)
+
+    MembershipLifecycleService(db).complete_subscription_and_continue(pred, today=today)
+    db.commit()
+    db.refresh(pred)
+    db.refresh(p1)
+    db.refresh(p2)
+    db.refresh(sched)
+
+    assert pred.status == STATUS_EXPIRED
+    assert p1.status == STATUS_EXPIRED
+    assert p2.status == STATUS_EXPIRED
+    assert sched.status == STATUS_ACTIVE
+    assert _active_count(db, member.id) == 1
+
+
 def test_zero_remaining_paused_does_not_block_scheduled_activation(db: Session):
     plan = _plan(db)
     member = _member(db, "9410000009")
