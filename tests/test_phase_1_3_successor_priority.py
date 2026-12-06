@@ -16,6 +16,7 @@ from core.membership_lifecycle import (
     STATUS_EXPIRED,
     STATUS_PAUSED,
     STATUS_SCHEDULED,
+    end_date_for_remaining_days,
 )
 from models import MembershipSubscription
 from services.membership_lifecycle_service import MembershipLifecycleService
@@ -728,4 +729,58 @@ def test_zero_remaining_paused_does_not_block_scheduled_activation(db: Session):
     assert pred.status == STATUS_EXPIRED
     _assert_expired_pause_metadata_cleared(paused)
     assert sched.status == STATUS_ACTIVE
+    assert _active_count(db, member.id) == 1
+
+
+def test_nightly_expiry_overdue_active_resumes_paused_member98_pattern(db: Session, monkeypatch):
+    """
+    Production member-98 pattern (2026-12-06): overdue active + paused waiter with 7 days.
+    Uses run_nightly_expired_membership_sync commit path (autoflush=False, partial unique index).
+    """
+    plan = _plan(db)
+    member = _member(db, "9410000098")
+    run_date = date(2026, 12, 6)
+    predecessor_end = date(2026, 12, 4)
+    remaining = 7
+
+    monkeypatch.setattr(
+        "services.subscription_service.date",
+        type("FixedDate", (), {"today": staticmethod(lambda: run_date)})(),
+    )
+
+    pred = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=date(2026, 11, 5),
+        end=predecessor_end,
+        status=STATUS_ACTIVE,
+        duration_value=30,
+    )
+    db.add(pred)
+    db.flush()
+    paused = _paid_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=date(2026, 8, 4),
+        end=date(2026, 12, 3),
+        status=STATUS_PAUSED,
+        remaining_days=remaining,
+        resume_after=pred.id,
+        paused_at=datetime(2026, 11, 27, 7, 11, 18, tzinfo=timezone.utc),
+    )
+    db.add(paused)
+    db.commit()
+    db.refresh(pred)
+    db.refresh(paused)
+
+    SubscriptionService(db).run_nightly_expired_membership_sync()
+
+    db.refresh(pred)
+    db.refresh(paused)
+    assert pred.status == STATUS_EXPIRED
+    assert paused.status == STATUS_ACTIVE
+    assert paused.start_date == run_date
+    assert paused.end_date == end_date_for_remaining_days(start=run_date, remaining_days=remaining)
+    assert paused.resume_after_subscription_id is None
+    assert paused.remaining_days is None
     assert _active_count(db, member.id) == 1

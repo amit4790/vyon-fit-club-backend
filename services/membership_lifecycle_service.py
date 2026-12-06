@@ -404,6 +404,11 @@ class MembershipLifecycleService:
         completed_id = subscription.id
         affected = {member_id}
 
+        # Persist terminal status before activating a successor (session uses autoflush=False).
+        # Otherwise PostgreSQL can receive status='active' on the pause resume before the
+        # predecessor's status='expired'|'cancelled', tripping uq_membership_subscriptions_one_effective_active.
+        self.db.flush([subscription])
+
         waiting_paused = self.repo.list_paused_waiting_for_subscription(completed_id)
         paused_queue_order = sorted(waiting_paused, key=_paused_queue_sort_key)
         self._chain_duplicate_paused_siblings(
