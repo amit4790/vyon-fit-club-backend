@@ -260,6 +260,62 @@ class MembershipLifecycleService:
             previous = sibling
         return [head]
 
+    def _resume_first_eligible_paused_in_queue(
+        self,
+        paused_queue_order: list[MembershipSubscription],
+        *,
+        member_id: int,
+        completed_subscription_id: int,
+        terminal_status: str,
+        today: date,
+    ) -> MembershipSubscription | None:
+        """
+        Walk paused waiters in queue order: expire zero-day rows, resume the first eligible row,
+        and chain any later paused siblings behind the resumed subscription.
+        """
+        for idx, paused in enumerate(paused_queue_order):
+            if paused.status != STATUS_PAUSED:
+                continue
+            try:
+                self.resume_subscription_from_pause(paused, today=today)
+            except InvalidLifecycleTransitionError:
+                continue
+            if paused.status == STATUS_EXPIRED:
+                continue
+            if paused.status != STATUS_ACTIVE:
+                continue
+
+            previous = paused
+            for sibling in paused_queue_order[idx + 1 :]:
+                if sibling.status != STATUS_PAUSED:
+                    continue
+                self.validate_and_set_resume_after(sibling, previous.id, relation="paused_wait")
+                previous = sibling
+
+            logger.info(
+                "Resumed paused subscription after predecessor ended",
+                extra={
+                    "member_id": member_id,
+                    "paused_subscription_id": paused.id,
+                    "completed_subscription_id": completed_subscription_id,
+                    "terminal_status": terminal_status,
+                },
+            )
+            return paused
+        return None
+
+    @staticmethod
+    def _pause_queue_tail_after_processing(
+        paused_queue_order: list[MembershipSubscription],
+        resumed: MembershipSubscription,
+    ) -> MembershipSubscription:
+        """Last paused row still waiting, or the resumed subscription if none remain."""
+        tail = resumed
+        for row in paused_queue_order:
+            if row.status == STATUS_PAUSED:
+                tail = row
+        return tail
+
     def _chain_duplicate_scheduled_siblings(
         self,
         waiting: list[MembershipSubscription],
@@ -301,6 +357,9 @@ class MembershipLifecycleService:
             raise InvalidLifecycleTransitionError("Only paused subscriptions can resume")
         if subscription.remaining_days is None or subscription.remaining_days <= 0:
             subscription.status = STATUS_EXPIRED
+            subscription.resume_after_subscription_id = None
+            subscription.paused_at = None
+            subscription.remaining_days = None
             return
 
         remaining = int(subscription.remaining_days)
@@ -321,7 +380,13 @@ class MembershipLifecycleService:
         assume_lock_held: bool = False,
     ) -> list[int]:
         """
-        Mark subscription terminal (expired/cancelled) and resume paused/scheduled successors.
+        Mark subscription terminal (expired/cancelled) and continue the successor queue.
+
+        At most one row may become ``active`` in this transaction (partial unique index).
+        Paused waiters are processed in queue order (zero-day rows expire first). The first
+        eligible pause resumes; any later paused siblings chain behind it. Scheduled waiters
+        on the same predecessor relink behind the pause-queue tail instead of activating in
+        parallel. If no paused row resumes, scheduled activation is unchanged.
         Returns member_ids that may need device access sync.
         """
         if terminal_status not in {STATUS_EXPIRED, STATUS_CANCELLED}:
@@ -340,28 +405,19 @@ class MembershipLifecycleService:
         affected = {member_id}
 
         waiting_paused = self.repo.list_paused_waiting_for_subscription(completed_id)
-        paused_to_resume = self._chain_duplicate_paused_siblings(
+        paused_queue_order = sorted(waiting_paused, key=_paused_queue_sort_key)
+        self._chain_duplicate_paused_siblings(
             waiting_paused,
             member_id=member_id,
             completed_subscription_id=completed_id,
         )
-
-        for paused in paused_to_resume:
-            if paused.status != STATUS_PAUSED:
-                continue
-            try:
-                self.resume_subscription_from_pause(paused, today=today)
-            except InvalidLifecycleTransitionError:
-                continue
-            logger.info(
-                "Resumed paused subscription after predecessor ended",
-                extra={
-                    "member_id": member_id,
-                    "paused_subscription_id": paused.id,
-                    "completed_subscription_id": completed_id,
-                    "terminal_status": terminal_status,
-                },
-            )
+        resumed = self._resume_first_eligible_paused_in_queue(
+            paused_queue_order,
+            member_id=member_id,
+            completed_subscription_id=completed_id,
+            terminal_status=terminal_status,
+            today=today,
+        )
 
         waiting_scheduled = self.repo.list_scheduled_waiting_for_subscription(completed_id)
         if waiting_scheduled:
@@ -370,10 +426,27 @@ class MembershipLifecycleService:
                 member_id=member_id,
                 completed_subscription_id=completed_id,
             )
-            try:
-                self.activate_scheduled_subscription(first_scheduled, today=today)
-            except InvalidLifecycleTransitionError:
-                pass
+            if resumed is not None:
+                pause_tail = self._pause_queue_tail_after_processing(paused_queue_order, resumed)
+                self.validate_and_set_resume_after(
+                    first_scheduled,
+                    pause_tail.id,
+                    relation="scheduled_wait",
+                )
+                logger.info(
+                    "Relinked scheduled queue behind resumed pause stack",
+                    extra={
+                        "member_id": member_id,
+                        "scheduled_subscription_id": first_scheduled.id,
+                        "pause_tail_subscription_id": pause_tail.id,
+                        "completed_subscription_id": completed_id,
+                    },
+                )
+            else:
+                try:
+                    self.activate_scheduled_subscription(first_scheduled, today=today)
+                except InvalidLifecycleTransitionError:
+                    pass
 
         if self.get_effective_active(member_id, today) is None:
             for sched in self.repo.list_orphan_scheduled_ready(member_id, today):
