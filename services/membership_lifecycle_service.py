@@ -260,6 +260,19 @@ class MembershipLifecycleService:
             previous = sibling
         return [head]
 
+    @staticmethod
+    def _pause_queue_tail(
+        paused_queue_order: list[MembershipSubscription],
+        resumed: MembershipSubscription,
+    ) -> MembershipSubscription:
+        """Tail of the pre-resume pause queue; otherwise the resumed subscription.
+
+        ``paused_queue_order`` must be captured before resume (resume clears paused_at).
+        """
+        if not paused_queue_order:
+            return resumed
+        return paused_queue_order[-1]
+
     def _chain_duplicate_scheduled_siblings(
         self,
         waiting: list[MembershipSubscription],
@@ -321,7 +334,12 @@ class MembershipLifecycleService:
         assume_lock_held: bool = False,
     ) -> list[int]:
         """
-        Mark subscription terminal (expired/cancelled) and resume paused/scheduled successors.
+        Mark subscription terminal (expired/cancelled) and continue the successor queue.
+
+        At most one row may become ``active`` in this transaction (partial unique index).
+        Eligible paused leftovers resume first. Scheduled waiters on the same predecessor
+        are relinked behind the pause-queue tail instead of activating in parallel.
+        If no paused row resumes, scheduled activation is unchanged.
         Returns member_ids that may need device access sync.
         """
         if terminal_status not in {STATUS_EXPIRED, STATUS_CANCELLED}:
@@ -340,12 +358,14 @@ class MembershipLifecycleService:
         affected = {member_id}
 
         waiting_paused = self.repo.list_paused_waiting_for_subscription(completed_id)
+        paused_queue_order = sorted(waiting_paused, key=_paused_queue_sort_key)
         paused_to_resume = self._chain_duplicate_paused_siblings(
             waiting_paused,
             member_id=member_id,
             completed_subscription_id=completed_id,
         )
 
+        resumed: MembershipSubscription | None = None
         for paused in paused_to_resume:
             if paused.status != STATUS_PAUSED:
                 continue
@@ -353,6 +373,9 @@ class MembershipLifecycleService:
                 self.resume_subscription_from_pause(paused, today=today)
             except InvalidLifecycleTransitionError:
                 continue
+            if paused.status != STATUS_ACTIVE:
+                continue
+            resumed = paused
             logger.info(
                 "Resumed paused subscription after predecessor ended",
                 extra={
@@ -370,10 +393,27 @@ class MembershipLifecycleService:
                 member_id=member_id,
                 completed_subscription_id=completed_id,
             )
-            try:
-                self.activate_scheduled_subscription(first_scheduled, today=today)
-            except InvalidLifecycleTransitionError:
-                pass
+            if resumed is not None:
+                pause_tail = self._pause_queue_tail(paused_queue_order, resumed)
+                self.validate_and_set_resume_after(
+                    first_scheduled,
+                    pause_tail.id,
+                    relation="scheduled_wait",
+                )
+                logger.info(
+                    "Relinked scheduled queue behind resumed pause stack",
+                    extra={
+                        "member_id": member_id,
+                        "scheduled_subscription_id": first_scheduled.id,
+                        "pause_tail_subscription_id": pause_tail.id,
+                        "completed_subscription_id": completed_id,
+                    },
+                )
+            else:
+                try:
+                    self.activate_scheduled_subscription(first_scheduled, today=today)
+                except InvalidLifecycleTransitionError:
+                    pass
 
         if self.get_effective_active(member_id, today) is None:
             for sched in self.repo.list_orphan_scheduled_ready(member_id, today):
