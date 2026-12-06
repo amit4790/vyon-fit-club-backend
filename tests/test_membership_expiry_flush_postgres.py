@@ -28,19 +28,28 @@ from sqlalchemy.pool import NullPool
 
 from core.membership_lifecycle import STATUS_ACTIVE, STATUS_EXPIRED, STATUS_PAUSED, end_date_for_remaining_days
 from database import Base
-from models import Invoice, Member, MembershipPlan, MembershipSubscription
+from models import Invoice, Member, MembershipPlan, MembershipSubscription, User
 from scripts.prod_lifecycle_reconciliation.constants import PRODUCTION_DB_HOST
 from services.subscription_service import SubscriptionService
 from tests.test_phase_1_3_scheduled_sequencing import _member, _plan
 
-_SUBSCRIPTION_TABLES = [
-    Member.__table__,
-    MembershipPlan.__table__,
-    MembershipSubscription.__table__,
-    Invoice.__table__,
-]
+# Tables required for nightly expiry / member-98 scenario (FK closure includes ``users`` for ``members``).
+_LIFECYCLE_TABLE_NAMES = frozenset(
+    {
+        User.__tablename__,
+        Member.__tablename__,
+        MembershipPlan.__tablename__,
+        MembershipSubscription.__tablename__,
+        Invoice.__tablename__,
+    }
+)
 
 _SCHEMA_PREFIX = "membership_expiry_test_"
+
+
+def _pg_lifecycle_tables():
+    """Metadata tables in dependency order for isolated schema DDL."""
+    return [table for table in Base.metadata.sorted_tables if table.name in _LIFECYCLE_TABLE_NAMES]
 
 
 def _pg_test_url() -> str:
@@ -125,7 +134,7 @@ def _create_isolated_pg_session() -> tuple[Session, Engine, str]:
 
     with engine.begin() as conn:
         conn.execute(text(f"SET search_path TO {schema_name}"))
-        Base.metadata.create_all(bind=conn, tables=_SUBSCRIPTION_TABLES)
+        Base.metadata.create_all(bind=conn, tables=_pg_lifecycle_tables())
 
     SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
     return SessionLocal(), engine, schema_name
@@ -154,6 +163,35 @@ def _stub_side_effects(monkeypatch):
         "_sync_device_access_for_members",
         lambda self, member_ids: (0, 0),
     )
+
+
+def test_pg_lifecycle_tables_include_users_before_members():
+    """DDL subset must follow SQLAlchemy FK order (members -> users)."""
+    names = [table.name for table in _pg_lifecycle_tables()]
+    assert set(names) == set(_LIFECYCLE_TABLE_NAMES)
+    assert names.index(User.__tablename__) < names.index(Member.__tablename__)
+
+
+def test_isolated_pg_fixture_creates_lifecycle_tables_and_partial_index(pg_db: Session):
+    """Fixture DDL must include FK dependencies (e.g. users) and the Postgres partial unique index."""
+    schema = pg_db.execute(text("SELECT current_schema()")).scalar_one()
+    assert schema.startswith(_SCHEMA_PREFIX)
+
+    for table_name in sorted(_LIFECYCLE_TABLE_NAMES):
+        pg_db.execute(text(f"SELECT 1 FROM {table_name} LIMIT 0"))
+
+    index_name = pg_db.execute(
+        text(
+            """
+            SELECT indexname
+            FROM pg_indexes
+            WHERE schemaname = current_schema()
+              AND tablename = 'membership_subscriptions'
+              AND indexname = 'uq_membership_subscriptions_one_effective_active'
+            """
+        )
+    ).scalar_one_or_none()
+    assert index_name == "uq_membership_subscriptions_one_effective_active"
 
 
 def test_nightly_expiry_flush_order_postgres(pg_db: Session, monkeypatch):
