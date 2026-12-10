@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Render Cron Job runner: POST sync-expired-memberships on the production API."""
+"""Render Cron Job runner: daily membership expiry sync + attendance retention purge.
+
+POSTs the production API (standalone HTTP client — no direct database access):
+  - /api/internal/cron/sync-expired-memberships
+  - /api/internal/cron/purge-attendance
+"""
 
 from __future__ import annotations
 
@@ -15,15 +20,26 @@ from typing import Any
 from urllib.parse import urlparse
 
 EXPIRY_SYNC_PATH = "/api/internal/cron/sync-expired-memberships"
+PURGE_ATTENDANCE_PATH = "/api/internal/cron/purge-attendance"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 
-SAFE_RESPONSE_KEYS = (
+SAFE_EXPIRY_RESPONSE_KEYS = (
     "message",
     "run_date",
     "subscriptions_marked_expired",
     "members_device_synced",
     "members_disabled_on_device",
     "members_still_enabled_on_device",
+)
+
+SAFE_PURGE_RESPONSE_KEYS = (
+    "message",
+    "punches_deleted",
+    "raw_logs_deleted",
+    "retention_days",
+    "punch_retention_days",
+    "punch_retention_months",
+    "raw_log_retention_days",
 )
 
 logger = logging.getLogger("run_expiry_sync")
@@ -87,8 +103,8 @@ def validate_api_base_url(api_base_url: str) -> str:
     return value.rstrip("/")
 
 
-def build_request_url(api_base_url: str) -> str:
-    return f"{api_base_url}{EXPIRY_SYNC_PATH}"
+def build_request_url(api_base_url: str, path: str) -> str:
+    return f"{api_base_url}{path}"
 
 
 def load_config() -> RunnerConfig:
@@ -104,7 +120,12 @@ def load_config() -> RunnerConfig:
     )
 
 
-def summarize_response_body(raw: bytes, *, status_code: int) -> str:
+def summarize_response_body(
+    raw: bytes,
+    *,
+    status_code: int,
+    safe_keys: tuple[str, ...],
+) -> str:
     """Return a JSON summary with only known safe fields from the cron contract."""
     if status_code < 200 or status_code >= 300:
         if status_code in (401, 503):
@@ -121,23 +142,42 @@ def summarize_response_body(raw: bytes, *, status_code: int) -> str:
         return json.dumps({"warning": "success_body_not_json"})
     if not isinstance(data, dict):
         return json.dumps({"warning": "success_body_not_object"})
-    summary: dict[str, Any] = {
-        key: data[key] for key in SAFE_RESPONSE_KEYS if key in data
-    }
+    summary: dict[str, Any] = {key: data[key] for key in safe_keys if key in data}
     return json.dumps(summary, sort_keys=True)
 
 
-def execute_expiry_sync(
+def _parse_success_dict(raw: bytes, safe_keys: tuple[str, ...]) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: data[key] for key in safe_keys if key in data}
+
+
+def execute_cron_post(
     config: RunnerConfig,
     *,
+    path: str,
+    safe_keys: tuple[str, ...],
+    log_label: str,
     urlopen: Any | None = None,
 ) -> int:
+    """
+    POST an internal cron endpoint. Returns 0 on success, 1 on failure.
+
+    log_label is used in log lines (e.g. EXPIRY_SYNC, ATTENDANCE_PURGE).
+    """
     opener = urlopen if urlopen is not None else urllib.request.urlopen
-    url = build_request_url(config.api_base_url)
+    url = build_request_url(config.api_base_url, path)
     started = time.perf_counter()
     logger.info(
-        "Starting expiry sync path=%s timeout_seconds=%.1f",
-        EXPIRY_SYNC_PATH,
+        "[%s] Starting path=%s timeout_seconds=%.1f",
+        log_label,
+        path,
         config.timeout_seconds,
     )
 
@@ -159,27 +199,30 @@ def execute_expiry_sync(
         status = exc.code
         body = exc.read() if exc.fp else b""
         duration_ms = int((time.perf_counter() - started) * 1000)
-        summary = summarize_response_body(body, status_code=status)
+        summary = summarize_response_body(body, status_code=status, safe_keys=safe_keys)
         if status == 401:
             logger.error(
-                "Expiry sync failed: invalid cron secret (HTTP 401) duration_ms=%d",
+                "[%s] FAILED: invalid cron secret (HTTP 401) duration_ms=%d",
+                log_label,
                 duration_ms,
             )
         elif status == 503:
             logger.error(
-                "Expiry sync failed: cron secret not configured on API (HTTP 503) duration_ms=%d",
+                "[%s] FAILED: cron secret not configured on API (HTTP 503) duration_ms=%d",
+                log_label,
                 duration_ms,
             )
         elif 300 <= status < 400:
             logger.error(
-                "Expiry sync failed: HTTP redirect not allowed (HTTP %s) duration_ms=%d",
+                "[%s] FAILED: HTTP redirect not allowed (HTTP %s) duration_ms=%d",
+                log_label,
                 status,
                 duration_ms,
             )
         else:
             logger.error(
-                "Expiry sync failed path=%s status=%s duration_ms=%d summary=%s",
-                EXPIRY_SYNC_PATH,
+                "[%s] FAILED: HTTP %s duration_ms=%d summary=%s",
+                log_label,
                 status,
                 duration_ms,
                 summary,
@@ -192,49 +235,87 @@ def execute_expiry_sync(
             reason is not None and "timed out" in str(reason).lower()
         ):
             logger.error(
-                "Expiry sync failed: request timed out duration_ms=%d",
+                "[%s] FAILED: request timed out duration_ms=%d",
+                log_label,
                 duration_ms,
             )
         else:
             logger.error(
-                "Expiry sync failed: network error duration_ms=%d reason_type=%s",
+                "[%s] FAILED: network error duration_ms=%d reason_type=%s",
+                log_label,
                 duration_ms,
                 type(reason).__name__ if reason is not None else "unknown",
             )
         return 1
     except TimeoutError:
         duration_ms = int((time.perf_counter() - started) * 1000)
-        logger.error("Expiry sync failed: request timed out duration_ms=%d", duration_ms)
+        logger.error("[%s] FAILED: request timed out duration_ms=%d", log_label, duration_ms)
         return 1
 
     duration_ms = int((time.perf_counter() - started) * 1000)
     if 300 <= status < 400:
         logger.error(
-            "Expiry sync failed: HTTP redirect not allowed (HTTP %s) duration_ms=%d",
+            "[%s] FAILED: HTTP redirect not allowed (HTTP %s) duration_ms=%d",
+            log_label,
             status,
             duration_ms,
         )
         return 1
     if status < 200 or status >= 300:
-        summary = summarize_response_body(body, status_code=status)
+        summary = summarize_response_body(body, status_code=status, safe_keys=safe_keys)
         logger.error(
-            "Expiry sync failed path=%s status=%s duration_ms=%d summary=%s",
-            EXPIRY_SYNC_PATH,
+            "[%s] FAILED: HTTP %s duration_ms=%d summary=%s",
+            log_label,
             status,
             duration_ms,
             summary,
         )
         return 1
 
-    summary = summarize_response_body(body, status_code=status)
+    summary = summarize_response_body(body, status_code=status, safe_keys=safe_keys)
     logger.info(
-        "Expiry sync succeeded path=%s status=%s duration_ms=%d summary=%s",
-        EXPIRY_SYNC_PATH,
-        status,
+        "[%s] SUCCESS duration_ms=%d summary=%s",
+        log_label,
         duration_ms,
         summary,
     )
+    if log_label == "ATTENDANCE_PURGE":
+        parsed = _parse_success_dict(body, safe_keys)
+        if "punches_deleted" in parsed:
+            logger.info("[%s] punches_deleted=%s", log_label, parsed["punches_deleted"])
+        if "raw_logs_deleted" in parsed:
+            logger.info("[%s] raw_logs_deleted=%s", log_label, parsed["raw_logs_deleted"])
     return 0
+
+
+def execute_expiry_sync(
+    config: RunnerConfig,
+    *,
+    urlopen: Any | None = None,
+) -> int:
+    """POST sync-expired-memberships. Returns 0 on success, 1 on failure."""
+    return execute_cron_post(
+        config,
+        path=EXPIRY_SYNC_PATH,
+        safe_keys=SAFE_EXPIRY_RESPONSE_KEYS,
+        log_label="EXPIRY_SYNC",
+        urlopen=urlopen,
+    )
+
+
+def execute_purge_attendance(
+    config: RunnerConfig,
+    *,
+    urlopen: Any | None = None,
+) -> int:
+    """POST purge-attendance. Returns 0 on success, 1 on failure."""
+    return execute_cron_post(
+        config,
+        path=PURGE_ATTENDANCE_PATH,
+        safe_keys=SAFE_PURGE_RESPONSE_KEYS,
+        log_label="ATTENDANCE_PURGE",
+        urlopen=urlopen,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -248,7 +329,15 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         logger.error("Configuration error: %s", exc)
         return 1
-    return execute_expiry_sync(config)
+
+    exit_code = 0
+    exit_code |= execute_expiry_sync(config)
+    exit_code |= execute_purge_attendance(config)
+    if exit_code != 0:
+        logger.error("Cron runner finished with failures (exit_code=%d)", exit_code)
+    else:
+        logger.info("Cron runner finished successfully")
+    return exit_code
 
 
 if __name__ == "__main__":

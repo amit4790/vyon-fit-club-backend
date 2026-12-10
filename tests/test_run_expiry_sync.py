@@ -205,3 +205,182 @@ def test_no_redirect_handler_refuses_redirect():
         )
         is None
     )
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+@patch("run_expiry_sync.urllib.request.urlopen")
+def test_purge_attendance_success(mock_urlopen):
+    mock_urlopen.return_value = _success_response(
+        {
+            "message": "Old attendance data purged",
+            "punches_deleted": 0,
+            "raw_logs_deleted": 125,
+            "retention_days": 90,
+            "punch_retention_days": 90,
+            "punch_retention_months": 3,
+            "raw_log_retention_days": 14,
+            "unexpected_secret_field": "must not appear",
+        }
+    )
+    config = runner.load_config()
+    assert runner.execute_purge_attendance(config) == 0
+    request = mock_urlopen.call_args[0][0]
+    assert request.get_full_url() == f"{HTTPS_BASE}{runner.PURGE_ATTENDANCE_PATH}"
+    assert request.get_method() == "POST"
+    assert request.headers["X-cron-secret"] == "test-secret"
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_purge_attendance_http_500():
+    body = io.BytesIO(b'{"detail":"db error"}')
+    err = urllib.error.HTTPError(
+        url=f"{HTTPS_BASE}{runner.PURGE_ATTENDANCE_PATH}",
+        code=500,
+        msg="Internal Server Error",
+        hdrs=None,
+        fp=body,
+    )
+    with patch("run_expiry_sync.urllib.request.urlopen", side_effect=err):
+        config = runner.load_config()
+        assert runner.execute_purge_attendance(config) == 1
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_purge_attendance_http_401():
+    body = io.BytesIO(b'{"detail":"Invalid cron secret"}')
+    err = urllib.error.HTTPError(
+        url=f"{HTTPS_BASE}{runner.PURGE_ATTENDANCE_PATH}",
+        code=401,
+        msg="Unauthorized",
+        hdrs=None,
+        fp=body,
+    )
+    with patch("run_expiry_sync.urllib.request.urlopen", side_effect=err):
+        config = runner.load_config()
+        assert runner.execute_purge_attendance(config) == 1
+
+
+def test_summarize_purge_response_allowlists_only_known_keys():
+    raw = json.dumps(
+        {
+            "message": "Old attendance data purged",
+            "punches_deleted": 1,
+            "raw_logs_deleted": 2,
+            "punch_retention_months": 3,
+            "raw_log_retention_days": 14,
+            "internal_trace": "hidden",
+        }
+    ).encode()
+    summary = runner.summarize_response_body(
+        raw,
+        status_code=200,
+        safe_keys=runner.SAFE_PURGE_RESPONSE_KEYS,
+    )
+    parsed = json.loads(summary)
+    assert "internal_trace" not in parsed
+    assert parsed["punches_deleted"] == 1
+    assert parsed["raw_logs_deleted"] == 2
+
+
+def _mock_urlopen_factory(
+    outcomes: list[int | Exception | MagicMock],
+) -> MagicMock:
+    """Return urlopen mock that pops one outcome per call."""
+
+    calls: list[urllib.request.Request] = []
+
+    def _urlopen(req, timeout=None):
+        _ = timeout
+        calls.append(req)
+        if not outcomes:
+            raise AssertionError("unexpected extra HTTP call")
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, MagicMock):
+            return outcome
+        if outcome >= 400:
+            raise urllib.error.HTTPError(
+                req.get_full_url(),
+                outcome,
+                "Error",
+                None,
+                io.BytesIO(b'{"detail":"error"}'),
+            )
+        raise AssertionError("use MagicMock for success responses")
+
+    mock = MagicMock(side_effect=_urlopen)
+    mock.calls = calls  # type: ignore[attr-defined]
+    return mock
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_main_both_success():
+    expiry = _success_response(
+        {
+            "message": "ok",
+            "run_date": "2026-12-10",
+            "subscriptions_marked_expired": 0,
+            "members_device_synced": 0,
+            "members_disabled_on_device": 0,
+            "members_still_enabled_on_device": 0,
+        }
+    )
+    purge = _success_response(
+        {
+            "message": "Old attendance data purged",
+            "punches_deleted": 0,
+            "raw_logs_deleted": 0,
+            "punch_retention_months": 3,
+            "raw_log_retention_days": 14,
+        }
+    )
+    mock = _mock_urlopen_factory([expiry, purge])
+    with patch("run_expiry_sync.urllib.request.urlopen", mock):
+        assert runner.main() == 0
+    assert len(mock.calls) == 2
+    assert mock.calls[0].get_full_url().endswith(runner.EXPIRY_SYNC_PATH)
+    assert mock.calls[1].get_full_url().endswith(runner.PURGE_ATTENDANCE_PATH)
+    assert mock.calls[0].headers["X-cron-secret"] == "test-secret"
+    assert mock.calls[1].headers["X-cron-secret"] == "test-secret"
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_main_expiry_success_purge_fails():
+    expiry = _success_response({"message": "ok", "run_date": "2026-12-10"})
+    mock = _mock_urlopen_factory([expiry, 500])
+    with patch("run_expiry_sync.urllib.request.urlopen", mock):
+        assert runner.main() == 1
+    assert len(mock.calls) == 2
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_main_expiry_fails_purge_success():
+    purge = _success_response(
+        {
+            "message": "Old attendance data purged",
+            "punches_deleted": 0,
+            "raw_logs_deleted": 0,
+        }
+    )
+    mock = _mock_urlopen_factory([500, purge])
+    with patch("run_expiry_sync.urllib.request.urlopen", mock):
+        assert runner.main() == 1
+    assert len(mock.calls) == 2
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_main_both_fail():
+    mock = _mock_urlopen_factory([500, 401])
+    with patch("run_expiry_sync.urllib.request.urlopen", mock):
+        assert runner.main() == 1
+    assert len(mock.calls) == 2
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_main_runs_purge_even_when_expiry_fails():
+    mock = _mock_urlopen_factory([500, 500])
+    with patch("run_expiry_sync.urllib.request.urlopen", mock):
+        runner.main()
+    assert len(mock.calls) == 2
+    assert mock.calls[1].get_full_url().endswith(runner.PURGE_ATTENDANCE_PATH)
