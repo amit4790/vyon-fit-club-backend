@@ -384,3 +384,27 @@ def test_main_runs_purge_even_when_expiry_fails():
         runner.main()
     assert len(mock.calls) == 2
     assert mock.calls[1].get_full_url().endswith(runner.PURGE_ATTENDANCE_PATH)
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+@patch("run_expiry_sync.execute_purge_attendance", return_value=0)
+@patch(
+    "run_expiry_sync.execute_expiry_sync",
+    side_effect=RuntimeError("must not appear in logs"),
+)
+def test_main_unexpected_expiry_exception_still_runs_purge(mock_expiry, mock_purge):
+    assert runner.main() == 1
+    mock_expiry.assert_called_once()
+    mock_purge.assert_called_once()
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+@patch(
+    "run_expiry_sync.execute_purge_attendance",
+    side_effect=RuntimeError("must not appear in logs"),
+)
+@patch("run_expiry_sync.execute_expiry_sync", return_value=0)
+def test_main_unexpected_purge_exception_after_expiry_success(mock_expiry, mock_purge):
+    assert runner.main() == 1
+    mock_expiry.assert_called_once()
+    mock_purge.assert_called_once()

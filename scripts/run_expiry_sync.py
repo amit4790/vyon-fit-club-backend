@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
@@ -318,6 +319,24 @@ def execute_purge_attendance(
     )
 
 
+def _run_cron_step(log_label: str, operation: Callable[[], int]) -> int:
+    """
+    Run one cron step; isolate unexpected failures from the other step.
+
+    Logs only the operation label and exception type (no message/traceback)
+    so secrets from nested errors are not written to cron logs.
+    """
+    try:
+        return operation()
+    except Exception as exc:
+        logger.error(
+            "[%s] FAILED: unexpected exception type=%s",
+            log_label,
+            type(exc).__name__,
+        )
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     _ = argv
     logging.basicConfig(
@@ -331,8 +350,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     exit_code = 0
-    exit_code |= execute_expiry_sync(config)
-    exit_code |= execute_purge_attendance(config)
+    exit_code |= _run_cron_step("EXPIRY_SYNC", lambda: execute_expiry_sync(config))
+    exit_code |= _run_cron_step(
+        "ATTENDANCE_PURGE",
+        lambda: execute_purge_attendance(config),
+    )
     if exit_code != 0:
         logger.error("Cron runner finished with failures (exit_code=%d)", exit_code)
     else:
