@@ -24,6 +24,8 @@ class Settings(BaseSettings):
 
     # Database Settings
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/vyonfitclub"
+    # Optional read-only prod URL for scripts (not used by the API runtime).
+    database_url_prod: str = ""
 
     # ZKTeco device settings (legacy pyzk/Standalone SDK)
     zkteco_device_host: str = "192.168.31.218"
@@ -54,6 +56,14 @@ class Settings(BaseSettings):
     # Comma-separated push_devices.serial_number values to skip when queueing sync
     # commands (e.g. lab placeholders TEST, TESTPROBE). Real gym device still syncs.
     device_push_exclude_serials: str = ""
+    # Non-destructive membership expiry: move users between access groups (not Pri=1 / DELETE).
+    device_access_group_active: int = 1
+    device_access_group_denied: int = 2
+    device_userinfo_verify: int = -1
+    device_userinfo_tz: str = "0000000100000000"
+    # Pilot-only manual queue via scripts/dry_run_grp_access_command.py --queue
+    device_access_grp_pilot_pin: str = "242"
+    device_access_grp_pilot_serial: str = "TBS2254700504"
     # Only these cdata tables are written to device_attendance_logs (comma-separated).
     # OPERLOG/BIODATA are ack'd without insert. Set "ATTLOG,USERINFO" while debugging sync.
     device_persist_cdata_tables: str = "ATTLOG"

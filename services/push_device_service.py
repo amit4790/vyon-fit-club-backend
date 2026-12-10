@@ -484,10 +484,17 @@ class PushDeviceService:
         if success:
             member.device_sync_status = "synced"
             member.last_device_sync_at = datetime.now(timezone.utc)
-            if re.search(r"\bPri=1\b", raw_command, re.IGNORECASE):
-                member.device_access_enabled = False
-            elif re.search(r"\bPri=0\b", raw_command, re.IGNORECASE):
-                member.device_access_enabled = True
+            grp_match = re.search(r"\bGrp=(\d+)", raw_command, re.IGNORECASE)
+            if grp_match:
+                grp = int(grp_match.group(1))
+                member.device_access_grp = grp
+                if grp == settings.device_access_group_denied:
+                    member.device_access_enabled = False
+                elif (
+                    grp == settings.device_access_group_active
+                    and re.search(r"\bPri=0\b", raw_command, re.IGNORECASE)
+                ):
+                    member.device_access_enabled = True
         else:
             member.device_sync_status = "failed"
 
@@ -496,16 +503,15 @@ class PushDeviceService:
         member.device_sync_status = "pending"
         member.last_device_sync_at = None
 
-    def _member_device_privilege(self, member_id: int) -> int:
-        """Pri=0 when member has active non-expired membership; else Pri=1 (inactive)."""
+    def _member_access_active_on_device(self, member_id: int) -> bool:
+        """True when member has active non-expired membership (Grp=1); else Grp=2 deny schedule."""
         from datetime import date
 
-        from core.device_pins import DEVICE_PRIVILEGE_INACTIVE, DEVICE_PRIVILEGE_NORMAL
         from repositories.subscription_repository import SubscriptionRepository
 
-        if SubscriptionRepository(self.db).member_has_active_membership(member_id, date.today()):
-            return DEVICE_PRIVILEGE_NORMAL
-        return DEVICE_PRIVILEGE_INACTIVE
+        return SubscriptionRepository(self.db).member_has_active_membership(
+            member_id, date.today()
+        )
 
     def queue_command(
         self,
@@ -820,12 +826,9 @@ class PushDeviceService:
         """
         Enable or disable a member's device access without deleting biometrics.
 
-        Uses DATA UPDATE USERINFO with Pri=0 (normal) or Pri=1 (inactive).
-        Face templates remain on the device so renewing can re-enable quickly.
+        Uses DATA UPDATE USERINFO with Pri=0 and Grp=1 (active) or Grp=2 (denied
+        schedule). Face templates remain on the device so renewing can re-enable quickly.
         """
-        from core.device_pins import DEVICE_PRIVILEGE_INACTIVE, DEVICE_PRIVILEGE_NORMAL
-
-        privilege = DEVICE_PRIVILEGE_NORMAL if enabled else DEVICE_PRIVILEGE_INACTIVE
         serials = self._active_device_serials()
         if not serials:
             logger.warning(
@@ -834,15 +837,26 @@ class PushDeviceService:
             )
             return []
 
+        from models import Member
+
+        member_row = (
+            self.db.query(Member).filter(Member.id == member_id).first()
+        )
+        card = (
+            (member_row.device_card or "").strip()
+            if member_row and member_row.device_card
+            else None
+        )
+
         commands: List[DeviceCommand] = []
         for index, serial in enumerate(serials):
             command_id = self._next_command_id(member_id=member_id, salt=index + 900)
-            command_str = UserSyncCommand.build_update_userinfo_command(
+            command_str = UserSyncCommand.build_member_access_userinfo_command(
                 command_id=command_id,
                 pin=str(member_id),
                 name=member_name,
-                privilege=privilege,
-                password="",
+                access_active=enabled,
+                card=card,
             )
             commands.append(
                 self.queue_command(
@@ -853,23 +867,25 @@ class PushDeviceService:
                     commit=False,
                 )
             )
+            grp = (
+                settings.device_access_group_active
+                if enabled
+                else settings.device_access_group_denied
+            )
             logger.info(
                 f"Queued member access {'enable' if enabled else 'disable'} "
-                f"for member {member_id} on {serial} (Pri={privilege})",
+                f"for member {member_id} on {serial} (Grp={grp})",
                 extra={
                     "member_id": member_id,
                     "device_serial": serial,
                     "enabled": enabled,
-                    "privilege": privilege,
+                    "grp": grp,
                     "command_id": command_id,
                 },
             )
 
-        from models import Member
-
-        member = self.db.query(Member).filter(Member.id == member_id).first()
-        if member:
-            self._mark_member_sync_pending(member)
+        if member_row:
+            self._mark_member_sync_pending(member_row)
         self._commit_and_mark(serials)
         return commands
 
@@ -902,7 +918,6 @@ class PushDeviceService:
                     pin=str(pin),
                     name=trainer_name,
                     privilege=0,
-                    password="",
                 )
                 commands.append(
                     self.queue_command(
@@ -1130,17 +1145,20 @@ class PushDeviceService:
         then call device_poll_cache.mark_command_queued(device_serial).
         """
         commands: List[DeviceCommand] = []
-        passwd = str(getattr(member, "pin", None) or "")
+        pin_secret = str(getattr(member, "pin", None) or "").strip() or None
         member_name = getattr(member, "full_name", None) or getattr(member, "name", "") or ""
+        device_card = getattr(member, "device_card", None)
+        card = device_card.strip() if isinstance(device_card, str) and device_card.strip() else None
 
         userinfo_cmd_id = self._next_command_id(member_id=member.id, salt=salt_base)
-        privilege = self._member_device_privilege(int(member.id))
-        userinfo_command = UserSyncCommand.build_update_userinfo_command(
+        access_active = self._member_access_active_on_device(int(member.id))
+        userinfo_command = UserSyncCommand.build_member_access_userinfo_command(
             command_id=userinfo_cmd_id,
             pin=str(member.id),
             name=member_name,
-            privilege=privilege,
-            password=passwd,
+            access_active=access_active,
+            card=card,
+            password=pin_secret,
         )
         commands.append(
             self.queue_command(
@@ -1270,16 +1288,62 @@ class UserSyncCommand:
         pin: str,
         name: str,
         privilege: int = 0,
-        password: str = "",
+        password: str | None = None,
+        *,
+        card: str | None = None,
+        grp: int | None = None,
+        tz: str | None = None,
+        verify: int | None = None,
     ) -> str:
-        """Build DATA UPDATE USERINFO command used by bulk/single device re-sync."""
+        """Build DATA UPDATE USERINFO (trainers/admins). Omits empty Passwd=."""
         fields = [
             f"PIN={pin}",
             f"Name={name}",
             f"Pri={privilege}",
-            f"Passwd={password or ''}",
         ]
+        if password:
+            fields.append(f"Passwd={password}")
+        if card:
+            fields.append(f"Card={card}")
+        if grp is not None:
+            fields.append(f"Grp={grp}")
+        if tz:
+            fields.append(f"TZ={tz}")
+        if verify is not None:
+            fields.append(f"Verify={verify}")
         return f"C:{command_id}:DATA UPDATE USERINFO {chr(9).join(fields)}"
+
+    @staticmethod
+    def build_member_access_userinfo_command(
+        command_id: int,
+        pin: str,
+        name: str,
+        *,
+        access_active: bool,
+        card: str | None = None,
+        password: str | None = None,
+    ) -> str:
+        """
+        Member door access via group time period (never Pri=1 for expiry).
+
+        Always Pri=0 with Grp=1 (active) or Grp=2 (denied), plus configured TZ/Verify.
+        """
+        grp = (
+            settings.device_access_group_active
+            if access_active
+            else settings.device_access_group_denied
+        )
+        return UserSyncCommand.build_update_userinfo_command(
+            command_id=command_id,
+            pin=pin,
+            name=name,
+            privilege=0,
+            password=password,
+            card=card,
+            grp=grp,
+            tz=settings.device_userinfo_tz,
+            verify=settings.device_userinfo_verify,
+        )
 
     @staticmethod
     def build_update_biophoto_command(

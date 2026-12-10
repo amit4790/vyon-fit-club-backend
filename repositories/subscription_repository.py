@@ -227,7 +227,7 @@ class SubscriptionRepository:
         """
         Members without a valid plan whose device access is not yet marked inactive.
 
-        Used by nightly cron to avoid re-queueing Pri=1 for everyone every night.
+        Used by nightly cron to avoid re-queueing Grp=2 for everyone every night.
         """
         has_active = (
             select(MembershipSubscription.id)

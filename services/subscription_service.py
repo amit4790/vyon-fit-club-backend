@@ -225,7 +225,7 @@ class SubscriptionService:
     def run_nightly_expired_membership_sync(self) -> dict[str, int | str]:
         """
         Intended for daily cron: flip overdue subscriptions and queue device updates
-        only for members who expired tonight or still need Pri=1 (see
+        only for members who expired tonight or still need Grp=2 (see
         ``device_access_enabled`` on members).
         """
         today = date.today()
@@ -260,7 +260,7 @@ class SubscriptionService:
         }
 
     def _sync_device_access_for_members(self, member_ids: set[int]) -> tuple[int, int]:
-        """Queue Pri=0/1 USERINFO updates so device access matches membership."""
+        """Queue Grp=1/2 USERINFO updates (Pri=0) so device access matches membership."""
         disabled = 0
         still_enabled = 0
         if not member_ids or not settings.device_push_enabled:

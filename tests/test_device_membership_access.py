@@ -1,4 +1,4 @@
-"""Tests for membership expiry → device access disable (Pri=1) / enable (Pri=0)."""
+"""Tests for membership expiry → device access via Grp=2 / Grp=1 (Pri=0)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from core.device_pins import DEVICE_PRIVILEGE_INACTIVE, DEVICE_PRIVILEGE_NORMAL
+from core.config import settings
 from database import Base
 from models import DeviceCommand, Member, MembershipPlan, MembershipSubscription, PushDevice
 from repositories.subscription_repository import SubscriptionRepository
@@ -70,25 +70,100 @@ def _seed_member_and_plan(db: Session) -> tuple[Member, MembershipPlan]:
     return member, plan
 
 
-class TestUserInfoPrivilegeCommands:
-    def test_inactive_privilege_command(self):
-        cmd = UserSyncCommand.build_update_userinfo_command(
+class TestMemberAccessUserInfoCommands:
+    def test_deactivate_grp2_no_empty_passwd(self):
+        cmd = UserSyncCommand.build_member_access_userinfo_command(
             command_id=42,
             pin="15",
             name="Expired Member",
-            privilege=DEVICE_PRIVILEGE_INACTIVE,
+            access_active=False,
         )
-        assert "Pri=1" in cmd
+        assert "Pri=0" in cmd
+        assert f"Grp={settings.device_access_group_denied}" in cmd
+        assert "Pri=1" not in cmd
+        assert "Passwd=" not in cmd
+        assert f"TZ={settings.device_userinfo_tz}" in cmd
+        assert f"Verify={settings.device_userinfo_verify}" in cmd
         assert cmd.startswith("C:42:DATA UPDATE USERINFO")
 
-    def test_normal_privilege_command(self):
-        cmd = UserSyncCommand.build_update_userinfo_command(
+    def test_restore_grp1(self):
+        cmd = UserSyncCommand.build_member_access_userinfo_command(
             command_id=7,
             pin="15",
             name="Active Member",
-            privilege=DEVICE_PRIVILEGE_NORMAL,
+            access_active=True,
         )
+        assert f"Grp={settings.device_access_group_active}" in cmd
         assert "Pri=0" in cmd
+
+    def test_includes_card_when_present(self):
+        cmd = UserSyncCommand.build_member_access_userinfo_command(
+            command_id=1,
+            pin="242",
+            name="Karishma Sharma",
+            access_active=True,
+            card="12345",
+        )
+        assert "Card=12345" in cmd
+
+    def test_update_userinfo_omits_blank_password(self):
+        cmd = UserSyncCommand.build_update_userinfo_command(
+            command_id=3,
+            pin="9",
+            name="Trainer",
+            privilege=0,
+            password="",
+        )
+        assert "Passwd=" not in cmd
+
+    def test_update_userinfo_includes_password_when_set(self):
+        cmd = UserSyncCommand.build_update_userinfo_command(
+            command_id=3,
+            pin="9",
+            name="Admin",
+            privilege=14,
+            password="9999",
+        )
+        assert "Passwd=9999" in cmd
+
+
+class TestAckMemberAccessGrp:
+    def test_grp2_sets_disabled(self, db: Session):
+        member, _ = _seed_member_and_plan(db)
+        member.device_access_enabled = True
+        db.commit()
+
+        svc = PushDeviceService(db)
+        command = DeviceCommand(
+            device_serial="TBS2254700504",
+            command_id="99",
+            command=(
+                f"C:99:DATA UPDATE USERINFO PIN={member.id}\tName=x\t"
+                f"Pri=0\tGrp=2\tTZ={settings.device_userinfo_tz}\tVerify=-1"
+            ),
+            status="executing",
+        )
+        svc._apply_member_sync_status_from_ack(command, success=True)  # noqa: SLF001
+        assert member.device_access_enabled is False
+        assert member.device_access_grp == 2
+
+    def test_grp1_pri0_sets_enabled(self, db: Session):
+        member, _ = _seed_member_and_plan(db)
+        db.commit()
+
+        svc = PushDeviceService(db)
+        command = DeviceCommand(
+            device_serial="TBS2254700504",
+            command_id="100",
+            command=(
+                f"C:100:DATA UPDATE USERINFO PIN={member.id}\tName=x\t"
+                f"Pri=0\tGrp=1\tTZ={settings.device_userinfo_tz}\tVerify=-1"
+            ),
+            status="executing",
+        )
+        svc._apply_member_sync_status_from_ack(command, success=True)  # noqa: SLF001
+        assert member.device_access_enabled is True
+        assert member.device_access_grp == 1
 
 
 class TestSetMemberAccessOnDevices:
@@ -108,7 +183,8 @@ class TestSetMemberAccessOnDevices:
             enabled=False,
         )
         assert len(commands) == 1
-        assert "Pri=1" in commands[0].command
+        assert f"Grp={settings.device_access_group_denied}" in commands[0].command
+        assert "Pri=1" not in commands[0].command
         assert f"PIN={member.id}" in commands[0].command
 
     def test_queues_enable_command(self, db: Session):
@@ -122,7 +198,38 @@ class TestSetMemberAccessOnDevices:
             enabled=True,
         )
         assert len(commands) == 1
+        assert f"Grp={settings.device_access_group_active}" in commands[0].command
         assert "Pri=0" in commands[0].command
+
+
+class TestQueueMemberSyncInactiveGrp:
+    def test_resync_expired_member_queues_grp2(self, db: Session):
+        member, plan = _seed_member_and_plan(db)
+        sub = MembershipSubscription(
+            member_id=member.id,
+            plan_id=plan.id,
+            start_date=date.today() - timedelta(days=40),
+            end_date=date.today() - timedelta(days=1),
+            status="expired",
+            payment_status="paid",
+            base_price=1000,
+            tax_percent=18,
+            tax_amount=180,
+            total_amount=1180,
+        )
+        db.add_all([sub, PushDevice(serial_number="TBS2254700504", is_active=True)])
+        db.commit()
+
+        svc = PushDeviceService(db)
+        queued = svc._queue_member_sync_commands(  # noqa: SLF001
+            member=member,
+            device_serial="TBS2254700504",
+            salt_base=member.id,
+            commit=True,
+        )
+        assert len(queued) >= 1
+        assert f"Grp={settings.device_access_group_denied}" in queued[0].command
+        assert "Pri=1" not in queued[0].command
 
 
 class TestExpiredSubscriptionDeviceSync:

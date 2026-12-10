@@ -37,8 +37,9 @@ class Member(Base):
     device_card: Mapped[int | None] = mapped_column(Integer, nullable=True)
     device_sync_status: Mapped[str] = mapped_column(String(20), nullable=False, default="unlinked")
     last_device_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # None = unknown; True/False set from successful USERINFO ACK (Pri=0 / Pri=1).
+    # None = unknown; True/False set from successful USERINFO ACK (Grp=1 / Grp=2).
     device_access_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    device_access_grp: Mapped[int | None] = mapped_column(Integer, nullable=True)
     trainer_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
