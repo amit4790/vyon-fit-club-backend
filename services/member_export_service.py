@@ -289,6 +289,36 @@ def _summary_for_subscriptions(
             counsellor=money.counsellor,
         )
 
+    upcoming = [
+        item
+        for item in subscriptions
+        if item.status in {"active", "scheduled"} and item.start_date > today
+    ]
+    if upcoming:
+        money_by_id = {
+            item.id: _money_from_invoice(item, latest_invoice_by_subscription.get(item.id))
+            for item in upcoming
+        }
+        unpaid = [item for item in upcoming if money_by_id[item.id].payment_status != "paid"]
+        focus_pool = unpaid or upcoming
+        focus = min(focus_pool, key=lambda item: (item.start_date, item.id))
+        money = money_by_id[focus.id]
+        status_label = _active_status_label(money.payment_status)
+        return MembershipSummary(
+            status_key=STATUS_LABEL_TO_KEY.get(status_label, "active"),
+            status_label=status_label,
+            plan_label=_plan_name(focus),
+            start_date=focus.start_date,
+            end_date=focus.end_date,
+            payment_status=money.payment_status,
+            focus_subscription_id=focus.id,
+            active_memberships=[],
+            membership_cost=money.cost,
+            discount=money.discount,
+            amount_paid=money.amount_paid,
+            counsellor=money.counsellor,
+        )
+
     latest = max(subscriptions, key=lambda item: (item.end_date, item.id))
     invoice = latest_invoice_by_subscription.get(latest.id)
     money = _money_from_invoice(latest, invoice)

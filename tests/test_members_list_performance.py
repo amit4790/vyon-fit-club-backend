@@ -74,6 +74,29 @@ def _seed_subscription(
     return row
 
 
+def test_list_members_future_dated_active_is_not_expired(db: Session):
+    """Paid membership with start_date in the future must not appear as Expired on the list."""
+    plan = _seed_plan(db)
+    member = _seed_member(db, name="Future Start", mobile="9000000099")
+    today = date.today()
+    _seed_subscription(
+        db,
+        member=member,
+        plan=plan,
+        start=today + timedelta(days=3),
+        end=today + timedelta(days=90),
+        payment_status="paid",
+        status="active",
+    )
+
+    _, _, summaries = MemberService(db).list_members(page=1, page_size=10, search=None)
+    summary = summaries[member.id]
+    assert summary.status_key == "active"
+    assert summary.status_label == "Active"
+    assert summary.start_date == today + timedelta(days=3)
+    assert summary.end_date == today + timedelta(days=90)
+
+
 def test_list_members_includes_membership_summary(db: Session):
     plan = _seed_plan(db)
     member = _seed_member(db, name="Active Member", mobile="9000000001")
