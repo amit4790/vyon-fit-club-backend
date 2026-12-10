@@ -40,7 +40,11 @@ def cron_purge_attendance(
     """
     Purge punches outside the calendar retention window and trim raw device logs.
 
-    Intended schedule: once per month (e.g. 1st of month), not daily.
+    Invoked daily by the existing Render Cron Job via ``scripts/run_expiry_sync.py``
+    (same job as membership expiry sync). Daily runs are intentional: raw device
+    logs use a short rolling window, and idempotent purge is safe between month
+    boundaries.
+
     Auth: header ``X-Cron-Secret`` must match ``CRON_SECRET``.
     """
     _require_cron_secret(x_cron_secret)
