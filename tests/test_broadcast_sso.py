@@ -25,6 +25,9 @@ from models import User
 from schemas.auth import UserInfo
 from services.auth_service import AuthService
 from services.gms_vyon_broadcast_sso_client import (
+    HEADER_NONCE,
+    HEADER_SIGNATURE,
+    HEADER_TIMESTAMP,
     build_signed_broadcast_handoff_request,
     request_broadcast_handoff,
 )
@@ -173,6 +176,78 @@ def test_missing_configuration_returns_503(api_client: TestClient, db: Session, 
     response = api_client.post("/api/admin/broadcast/sso", headers=_auth_headers(super_admin))
     assert response.status_code == 503
     assert "not configured" in response.json()["detail"].lower()
+
+
+@pytest.mark.parametrize(
+    "invalid_url",
+    [
+        f"http://gms.test{GMS_VYON_BROADCAST_SSO_SIGNING_PATH}",
+        f"https://{GMS_VYON_BROADCAST_SSO_SIGNING_PATH}",
+        _TEST_GMS_URL + "?x=1",
+        _TEST_GMS_URL + "#frag",
+        f"https://user:pass@gms.test{GMS_VYON_BROADCAST_SSO_SIGNING_PATH}",
+        f"https://gms.test/api/integrations/vyon/sso/broadcast/",
+    ],
+)
+def test_invalid_gms_url_returns_503(
+    api_client: TestClient,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_url: str,
+) -> None:
+    monkeypatch.setattr(settings, "gms_vyon_broadcast_sso_url", invalid_url)
+    monkeypatch.setattr(settings, "gms_vyon_broadcast_sso_integration_secret", _TEST_SECRET)
+    monkeypatch.setattr(settings, "gms_vyon_broadcast_sso_request_timeout_seconds", 5.0)
+    super_admin = _user(db, role=UserRole.SUPER_ADMIN.value)
+    response = api_client.post("/api/admin/broadcast/sso", headers=_auth_headers(super_admin))
+    assert response.status_code == 503
+
+
+@patch("services.gms_vyon_broadcast_sso_client.httpx.Client")
+def test_outgoing_http_request_hmac_headers_and_body(
+    mock_client_cls: MagicMock,
+    gms_settings: None,
+) -> None:
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "success": True,
+        "code": "handoff-code-token-value",
+        "expires_in": 60,
+        "callback_url": "https://broadcast.test/auth/callback",
+    }
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.post.return_value = mock_response
+    mock_client_cls.return_value = mock_http
+
+    request_broadcast_handoff(vyon_user_id="42")
+
+    mock_http.post.assert_called_once()
+    call_args, call_kwargs = mock_http.post.call_args
+    assert call_args[0] == _TEST_GMS_URL
+
+    headers = call_kwargs["headers"]
+    body = call_kwargs["content"]
+    assert isinstance(body, bytes)
+    assert body == b'{"vyon_user_id":"42"}'
+
+    timestamp = headers.get(HEADER_TIMESTAMP)
+    nonce = headers.get(HEADER_NONCE)
+    signature = headers.get(HEADER_SIGNATURE)
+    assert timestamp and str(timestamp).strip()
+    assert nonce and str(nonce).strip()
+    assert signature and str(signature).strip()
+
+    canonical = build_canonical_request(
+        method="POST",
+        path=GMS_VYON_BROADCAST_SSO_SIGNING_PATH,
+        timestamp=str(timestamp),
+        nonce=str(nonce),
+        raw_body=body,
+    )
+    expected_signature = sign_canonical_request(canonical, secret=_TEST_SECRET)
+    assert signature == expected_signature
 
 
 @patch("services.gms_vyon_broadcast_sso_client.httpx.Client")

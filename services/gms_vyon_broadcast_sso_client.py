@@ -68,16 +68,33 @@ def build_signed_broadcast_handoff_request(*, vyon_user_id: str, secret: str) ->
     )
 
 
+def _validate_gms_integration_url(url: str) -> str:
+    cleaned = url.strip()
+    if not cleaned:
+        raise GmsVyonBroadcastSsoConfigurationError()
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https":
+        raise GmsVyonBroadcastSsoConfigurationError()
+    if not parsed.hostname:
+        raise GmsVyonBroadcastSsoConfigurationError()
+    if parsed.username or parsed.password:
+        raise GmsVyonBroadcastSsoConfigurationError()
+    if parsed.path != GMS_VYON_BROADCAST_SSO_SIGNING_PATH:
+        raise GmsVyonBroadcastSsoConfigurationError()
+    if parsed.params or parsed.query or parsed.fragment:
+        raise GmsVyonBroadcastSsoConfigurationError()
+
+    return cleaned
+
+
 def _validate_settings() -> tuple[str, str, float]:
-    url = settings.gms_vyon_broadcast_sso_url.strip()
+    url = _validate_gms_integration_url(settings.gms_vyon_broadcast_sso_url)
     secret = settings.gms_vyon_broadcast_sso_integration_secret.strip()
-    if not url or not secret:
+    if not secret:
         raise GmsVyonBroadcastSsoConfigurationError()
     timeout = settings.gms_vyon_broadcast_sso_request_timeout_seconds
     if timeout <= 0:
-        raise GmsVyonBroadcastSsoConfigurationError()
-    parsed = urlparse(url)
-    if parsed.path != GMS_VYON_BROADCAST_SSO_SIGNING_PATH:
         raise GmsVyonBroadcastSsoConfigurationError()
     return url, secret, timeout
 
