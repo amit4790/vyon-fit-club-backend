@@ -92,6 +92,11 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 1440
 
+    # GMS trusted Vyon → Broadcast SSO (server-side only; never expose to browsers).
+    gms_vyon_broadcast_sso_url: str = ""
+    gms_vyon_broadcast_sso_integration_secret: str = ""
+    gms_vyon_broadcast_sso_request_timeout_seconds: float = 15.0
+
     # Mobile OTP / PIN auth
     mobile_otp_ttl_seconds: int = 300
     mobile_otp_session_ttl_minutes: int = 10
