@@ -12,12 +12,14 @@ import httpx
 
 from core.config import settings
 from core.gms_broadcast_sso_hmac import (
+    GMS_VYON_BROADCAST_ACCESS_PATH,
     GMS_VYON_BROADCAST_SSO_SIGNING_PATH,
     build_canonical_request,
     current_unix_timestamp,
     generate_request_nonce,
     sign_canonical_request,
 )
+from schemas.broadcast_access import BroadcastAccessResponse
 from schemas.broadcast_sso import BroadcastSsoHandoffResponse
 
 logger = logging.getLogger(__name__)
@@ -44,7 +46,12 @@ class SignedGmsBroadcastRequest:
     canonical: bytes
 
 
-def build_signed_broadcast_handoff_request(*, vyon_user_id: str, secret: str) -> SignedGmsBroadcastRequest:
+def build_signed_vyon_integration_request(
+    *,
+    signing_path: str,
+    vyon_user_id: str,
+    secret: str,
+) -> SignedGmsBroadcastRequest:
     subject = str(vyon_user_id).strip()
     if not subject:
         raise ValueError("vyon_user_id is required")
@@ -53,7 +60,7 @@ def build_signed_broadcast_handoff_request(*, vyon_user_id: str, secret: str) ->
     nonce = generate_request_nonce()
     canonical = build_canonical_request(
         method="POST",
-        path=GMS_VYON_BROADCAST_SSO_SIGNING_PATH,
+        path=signing_path,
         timestamp=timestamp,
         nonce=nonce,
         raw_body=raw_body,
@@ -65,6 +72,22 @@ def build_signed_broadcast_handoff_request(*, vyon_user_id: str, secret: str) ->
         nonce=nonce,
         signature=signature,
         canonical=canonical,
+    )
+
+
+def build_signed_broadcast_handoff_request(*, vyon_user_id: str, secret: str) -> SignedGmsBroadcastRequest:
+    return build_signed_vyon_integration_request(
+        signing_path=GMS_VYON_BROADCAST_SSO_SIGNING_PATH,
+        vyon_user_id=vyon_user_id,
+        secret=secret,
+    )
+
+
+def build_signed_broadcast_access_request(*, vyon_user_id: str, secret: str) -> SignedGmsBroadcastRequest:
+    return build_signed_vyon_integration_request(
+        signing_path=GMS_VYON_BROADCAST_ACCESS_PATH,
+        vyon_user_id=vyon_user_id,
+        secret=secret,
     )
 
 
@@ -88,6 +111,13 @@ def _validate_gms_integration_url(url: str) -> str:
     _validate_gms_integration_url_port(parsed)
 
     return cleaned
+
+
+def _gms_integration_url_for_path(*, configured_sso_url: str, signing_path: str) -> str:
+    base = _validate_gms_integration_url(configured_sso_url)
+    parsed = urlparse(base)
+    rebuilt = parsed._replace(path=signing_path, params="", query="", fragment="")
+    return rebuilt.geturl()
 
 
 def _explicit_port_text(parsed) -> str | None:
@@ -127,9 +157,16 @@ def _validate_settings() -> tuple[str, str, float]:
     return url, secret, timeout
 
 
-def request_broadcast_handoff(*, vyon_user_id: str) -> BroadcastSsoHandoffResponse:
-    url, secret, timeout = _validate_settings()
-    signed = build_signed_broadcast_handoff_request(vyon_user_id=vyon_user_id, secret=secret)
+def _post_signed_vyon_integration(
+    *,
+    configured_sso_url: str,
+    signing_path: str,
+    signed: SignedGmsBroadcastRequest,
+    secret: str,
+    timeout: float,
+) -> Any:
+    _ = secret  # validated by caller
+    url = _gms_integration_url_for_path(configured_sso_url=configured_sso_url, signing_path=signing_path)
     headers = {
         "Content-Type": "application/json",
         HEADER_TIMESTAMP: signed.timestamp,
@@ -140,33 +177,65 @@ def request_broadcast_handoff(*, vyon_user_id: str) -> BroadcastSsoHandoffRespon
         with httpx.Client(timeout=timeout) as client:
             response = client.post(url, content=signed.raw_body, headers=headers)
     except httpx.TimeoutException as exc:
-        logger.warning("GMS Broadcast SSO request timed out", extra={"path": GMS_VYON_BROADCAST_SSO_SIGNING_PATH})
+        logger.warning("GMS Vyon integration request timed out", extra={"path": signing_path})
         raise GmsVyonBroadcastSsoUpstreamError() from exc
     except httpx.HTTPError as exc:
         logger.warning(
-            "GMS Broadcast SSO request failed",
-            extra={"path": GMS_VYON_BROADCAST_SSO_SIGNING_PATH, "error_type": type(exc).__name__},
+            "GMS Vyon integration request failed",
+            extra={"path": signing_path, "error_type": type(exc).__name__},
         )
         raise GmsVyonBroadcastSsoUpstreamError() from exc
 
     if response.status_code != 200:
         logger.warning(
-            "GMS Broadcast SSO returned non-success status",
-            extra={"status_code": response.status_code, "path": GMS_VYON_BROADCAST_SSO_SIGNING_PATH},
+            "GMS Vyon integration returned non-success status",
+            extra={"status_code": response.status_code, "path": signing_path},
         )
         raise GmsVyonBroadcastSsoUpstreamError()
 
     try:
-        payload: Any = response.json()
+        return response.json()
     except ValueError as exc:
-        logger.warning("GMS Broadcast SSO returned invalid JSON", extra={"path": GMS_VYON_BROADCAST_SSO_SIGNING_PATH})
+        logger.warning("GMS Vyon integration returned invalid JSON", extra={"path": signing_path})
         raise GmsVyonBroadcastSsoUpstreamError() from exc
 
+
+def request_broadcast_handoff(*, vyon_user_id: str) -> BroadcastSsoHandoffResponse:
+    configured_url, secret, timeout = _validate_settings()
+    signed = build_signed_broadcast_handoff_request(vyon_user_id=vyon_user_id, secret=secret)
+    payload = _post_signed_vyon_integration(
+        configured_sso_url=configured_url,
+        signing_path=GMS_VYON_BROADCAST_SSO_SIGNING_PATH,
+        signed=signed,
+        secret=secret,
+        timeout=timeout,
+    )
     try:
-        return BroadcastSsoHandoffResponse.model_validate(payload)
+        handoff = BroadcastSsoHandoffResponse.model_validate(payload)
     except ValueError as exc:
         logger.warning(
             "GMS Broadcast SSO response failed validation",
             extra={"path": GMS_VYON_BROADCAST_SSO_SIGNING_PATH},
+        )
+        raise GmsVyonBroadcastSsoUpstreamError() from exc
+    return handoff
+
+
+def request_broadcast_access(*, vyon_user_id: str) -> BroadcastAccessResponse:
+    configured_url, secret, timeout = _validate_settings()
+    signed = build_signed_broadcast_access_request(vyon_user_id=vyon_user_id, secret=secret)
+    payload = _post_signed_vyon_integration(
+        configured_sso_url=configured_url,
+        signing_path=GMS_VYON_BROADCAST_ACCESS_PATH,
+        signed=signed,
+        secret=secret,
+        timeout=timeout,
+    )
+    try:
+        return BroadcastAccessResponse.model_validate(payload)
+    except ValueError as exc:
+        logger.warning(
+            "GMS Broadcast access response failed validation",
+            extra={"path": GMS_VYON_BROADCAST_ACCESS_PATH},
         )
         raise GmsVyonBroadcastSsoUpstreamError() from exc
