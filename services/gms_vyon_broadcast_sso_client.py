@@ -85,7 +85,35 @@ def _validate_gms_integration_url(url: str) -> str:
     if parsed.params or parsed.query or parsed.fragment:
         raise GmsVyonBroadcastSsoConfigurationError()
 
+    _validate_gms_integration_url_port(parsed)
+
     return cleaned
+
+
+def _explicit_port_text(parsed) -> str | None:
+    netloc = parsed.netloc
+    if not netloc:
+        return None
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[-1]
+    if netloc.startswith("["):
+        if "]:" not in netloc:
+            return None
+        return netloc.split("]:", 1)[1]
+    if ":" not in netloc:
+        return None
+    return netloc.rsplit(":", 1)[-1]
+
+
+def _validate_gms_integration_url_port(parsed) -> None:
+    port_text = _explicit_port_text(parsed)
+    if port_text is None:
+        return
+    if not port_text.isdigit():
+        raise GmsVyonBroadcastSsoConfigurationError()
+    port_num = int(port_text)
+    if port_num < 1 or port_num > 65535:
+        raise GmsVyonBroadcastSsoConfigurationError()
 
 
 def _validate_settings() -> tuple[str, str, float]:

@@ -187,6 +187,8 @@ def test_missing_configuration_returns_503(api_client: TestClient, db: Session, 
         _TEST_GMS_URL + "#frag",
         f"https://user:pass@gms.test{GMS_VYON_BROADCAST_SSO_SIGNING_PATH}",
         f"https://gms.test/api/integrations/vyon/sso/broadcast/",
+        f"https://gms.test:abc{GMS_VYON_BROADCAST_SSO_SIGNING_PATH}",
+        f"https://gms.test:99999{GMS_VYON_BROADCAST_SSO_SIGNING_PATH}",
     ],
 )
 def test_invalid_gms_url_returns_503(
