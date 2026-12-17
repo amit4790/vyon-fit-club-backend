@@ -96,6 +96,8 @@ class Settings(BaseSettings):
     gms_vyon_broadcast_sso_url: str = ""
     gms_vyon_broadcast_sso_integration_secret: str = ""
     gms_vyon_broadcast_sso_request_timeout_seconds: float = 15.0
+    gms_vyon_broadcast_sso_request_skew_seconds: int = 90
+    gms_members_integration_organization_slug: str = "vyon"
 
     # Mobile OTP / PIN auth
     mobile_otp_ttl_seconds: int = 300

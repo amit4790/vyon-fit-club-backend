@@ -24,6 +24,7 @@ from routes import (
     website_enquiries_router,
     gym_tablet_router,
     broadcast_sso_router,
+    gms_members_integration_router,
 )
 
 
@@ -77,6 +78,7 @@ def create_app() -> FastAPI:
     app.include_router(website_enquiries_router)
     app.include_router(gym_tablet_router)
     app.include_router(broadcast_sso_router)
+    app.include_router(gms_members_integration_router)
     return app
 
 
