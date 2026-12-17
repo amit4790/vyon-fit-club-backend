@@ -1,4 +1,4 @@
-"""Tests for SUPER_ADMIN Broadcast SSO launch via GMS integration."""
+"""Tests for admin Broadcast SSO launch and access via GMS integration."""
 
 from __future__ import annotations
 
@@ -113,10 +113,31 @@ def test_unauthenticated_rejected(api_client: TestClient) -> None:
     assert response.status_code == 401
 
 
-def test_non_super_admin_rejected(api_client: TestClient, db: Session, gms_settings: None) -> None:
-    admin = _user(db, role=UserRole.ADMIN.value)
-    response = api_client.post("/api/admin/broadcast/sso", headers=_auth_headers(admin))
+def test_trainer_rejected(api_client: TestClient, db: Session, gms_settings: None) -> None:
+    trainer = _user(db, role=UserRole.TRAINER.value)
+    response = api_client.post("/api/admin/broadcast/sso", headers=_auth_headers(trainer))
     assert response.status_code == 403
+
+
+@patch("services.gms_vyon_broadcast_sso_client.httpx.Client")
+def test_admin_can_issue_handoff(
+    mock_client_cls: MagicMock,
+    api_client: TestClient,
+    db: Session,
+    gms_settings: None,
+) -> None:
+    admin = _user(db, role=UserRole.ADMIN.value, user_id=7, email="admin@test.local")
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "code": "a" * 32,
+        "expires_in": 60,
+        "callback_url": "https://broadcast.test/auth/callback",
+    }
+    mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_response
+
+    response = api_client.post("/api/admin/broadcast/sso", headers=_auth_headers(admin))
+    assert response.status_code == 200, response.text
 
 
 @patch("services.gms_vyon_broadcast_sso_client.httpx.Client")

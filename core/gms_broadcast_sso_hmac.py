@@ -9,6 +9,7 @@ import time
 from typing import Final
 
 GMS_VYON_BROADCAST_SSO_SIGNING_PATH: Final = "/api/integrations/vyon/sso/broadcast"
+GMS_VYON_BROADCAST_ACCESS_PATH: Final = "/api/integrations/vyon/broadcast/access"
 
 
 def generate_request_nonce() -> str:
