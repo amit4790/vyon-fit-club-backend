@@ -22,9 +22,9 @@ from schemas.dashboard import (
 class DashboardService:
     """Service for dashboard operations"""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
         self.db = db
-        self.repository = DashboardRepository(db)
+        self.repository = DashboardRepository(db, viewer_role=viewer_role)
     
     def _build_admin_dashboard(self) -> AdminDashboardResponse:
         """
@@ -60,14 +60,18 @@ class DashboardService:
         )
 
     @staticmethod
-    def get_admin_dashboard(db: Session | None = None) -> AdminDashboardResponse:
+    def get_admin_dashboard(
+        db: Session | None = None,
+        *,
+        viewer_role: str | None = None,
+    ) -> AdminDashboardResponse:
         """Public admin dashboard API used by routes."""
         if db is not None:
-            return DashboardService(db)._build_admin_dashboard()
+            return DashboardService(db, viewer_role=viewer_role)._build_admin_dashboard()
 
         local_db = SessionLocal()
         try:
-            return DashboardService(local_db)._build_admin_dashboard()
+            return DashboardService(local_db, viewer_role=viewer_role)._build_admin_dashboard()
         finally:
             local_db.close()
     

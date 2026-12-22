@@ -43,9 +43,9 @@ def list_gym_members(
     page_size: int = Query(20, ge=1, le=100),
     search: str | None = Query(None),
     db: Session = Depends(get_db),
-    _session: SessionPayload = Depends(require_gym_tablet_access),
+    session: SessionPayload = Depends(require_gym_tablet_access),
 ) -> MemberListResponse:
-    service = MemberService(db)
+    service = MemberService(db, viewer_role=session.role)
     try:
         members, total_items, summaries = service.list_members(
             page=page,
@@ -77,14 +77,14 @@ def list_gym_members(
 def get_gym_member(
     member_id: int,
     db: Session = Depends(get_db),
-    _session: SessionPayload = Depends(require_gym_tablet_access),
+    session: SessionPayload = Depends(require_gym_tablet_access),
 ) -> MemberOperationResponse:
-    service = MemberService(db)
+    service = MemberService(db, viewer_role=session.role)
     try:
         member = service.get_member_or_raise(member_id)
     except MemberNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    summaries = MemberExportService(db).build_summaries_for_member_ids([member_id])
+    summaries = MemberExportService(db, viewer_role=session.role).build_summaries_for_member_ids([member_id])
     return MemberOperationResponse(
         message="Member details",
         data=_to_member_response(member, summaries.get(member_id)),
@@ -95,26 +95,26 @@ def get_gym_member(
 def get_body_analysis_overview(
     member_id: int,
     db: Session = Depends(get_db),
-    _session: SessionPayload = Depends(require_body_assessment_access),
+    session: SessionPayload = Depends(require_body_assessment_access),
 ) -> BodyAnalysisOverviewResponse:
     try:
-        MemberService(db).get_member_or_raise(member_id)
+        MemberService(db, viewer_role=session.role).get_member_or_raise(member_id)
     except MemberNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    return BodyAssessmentService(db).get_overview(member_id)
+    return BodyAssessmentService(db, viewer_role=session.role).get_overview(member_id)
 
 
 @router.get("/members/{member_id}/body-assessments", response_model=BodyAssessmentListResponse)
 def list_body_assessments(
     member_id: int,
     db: Session = Depends(get_db),
-    _session: SessionPayload = Depends(require_body_assessment_access),
+    session: SessionPayload = Depends(require_body_assessment_access),
 ) -> BodyAssessmentListResponse:
     try:
-        MemberService(db).get_member_or_raise(member_id)
+        MemberService(db, viewer_role=session.role).get_member_or_raise(member_id)
     except MemberNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    data = BodyAssessmentService(db).list_assessments(member_id)
+    data = BodyAssessmentService(db, viewer_role=session.role).list_assessments(member_id)
     return BodyAssessmentListResponse(message="Assessment history", data=data)
 
 
@@ -123,13 +123,13 @@ def get_body_progress(
     member_id: int,
     months: int = Query(3, ge=1, le=24),
     db: Session = Depends(get_db),
-    _session: SessionPayload = Depends(require_body_assessment_access),
+    session: SessionPayload = Depends(require_body_assessment_access),
 ) -> BodyProgressResponse:
     try:
-        MemberService(db).get_member_or_raise(member_id)
+        MemberService(db, viewer_role=session.role).get_member_or_raise(member_id)
     except MemberNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    return BodyAssessmentService(db).get_progress(member_id, months=months)
+    return BodyAssessmentService(db, viewer_role=session.role).get_progress(member_id, months=months)
 
 
 @router.post(
@@ -141,9 +141,9 @@ def create_body_assessment(
     member_id: int,
     payload: BodyAssessmentCreateRequest,
     db: Session = Depends(get_db),
-    _session: SessionPayload = Depends(require_body_assessment_access),
+    session: SessionPayload = Depends(require_body_assessment_access),
 ) -> BodyAssessmentOperationResponse:
-    service = BodyAssessmentService(db)
+    service = BodyAssessmentService(db, viewer_role=session.role)
     try:
         data = service.create_assessment(member_id, payload)
     except DuplicateAssessmentDateError as exc:
@@ -158,9 +158,9 @@ def create_body_assessment(
 def get_body_assessment(
     assessment_id: int,
     db: Session = Depends(get_db),
-    _session: SessionPayload = Depends(require_body_assessment_access),
+    session: SessionPayload = Depends(require_body_assessment_access),
 ) -> BodyAssessmentOperationResponse:
-    data = BodyAssessmentService(db).get_assessment(assessment_id)
+    data = BodyAssessmentService(db, viewer_role=session.role).get_assessment(assessment_id)
     if not data:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assessment not found")
     return BodyAssessmentOperationResponse(message="Assessment detail", data=data)

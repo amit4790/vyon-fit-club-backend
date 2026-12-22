@@ -43,10 +43,10 @@ class DuplicateAssessmentDateError(Exception):
 
 
 class BodyAssessmentService:
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
         self.db = db
         self.repo = BodyAssessmentRepository(db)
-        self.member_repo = MemberRepository(db)
+        self.member_repo = MemberRepository(db, viewer_role=viewer_role)
         self.trainer_repo = TrainerRepository(db)
 
     def _trainer_name(self, trainer_id: int) -> str | None:
@@ -229,6 +229,8 @@ class BodyAssessmentService:
         return self._to_response(assessment)
 
     def list_assessments(self, member_id: int) -> list[BodyAssessmentResponse]:
+        if not self.member_repo.get_member_by_id(member_id):
+            raise ValueError("Member not found")
         rows = self.repo.list_for_member(member_id)
         return [self._to_response(row) for row in rows]
 
@@ -236,9 +238,13 @@ class BodyAssessmentService:
         row = self.repo.get_by_id(assessment_id)
         if not row:
             return None
+        if not self.member_repo.get_member_by_id(row.member_id):
+            return None
         return self._to_response(row)
 
     def get_overview(self, member_id: int) -> BodyAnalysisOverviewResponse:
+        if not self.member_repo.get_member_by_id(member_id):
+            raise ValueError("Member not found")
         rows = self.repo.list_for_member(member_id, limit=1)
         latest = rows[0] if rows else None
         all_rows = self.repo.list_for_member(member_id, limit=500)
@@ -253,6 +259,8 @@ class BodyAssessmentService:
         )
 
     def get_progress(self, member_id: int, months: int = 3) -> BodyProgressResponse:
+        if not self.member_repo.get_member_by_id(member_id):
+            raise ValueError("Member not found")
         months = max(1, min(months, 24))
         since = date.today() - timedelta(days=months * 31)
         rows = self.repo.list_completed_since(member_id, since)

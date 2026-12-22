@@ -14,7 +14,11 @@ from core.authorization import can_access_admin, can_access_body_assessments, ca
 from core.roles import UserRole
 from database import get_db
 from models import Member
+from core.member_visibility import is_member_hidden_from_viewer
 from services.auth_service import AuthService, InvalidTokenError, SessionPayload, TokenExpiredError
+from services.member_service import MemberService
+from services.invoice_service import InvoiceService
+from services.member_export_service import MemberExportService
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -92,6 +96,63 @@ def require_linked_member_id(
     member = db.execute(
         select(Member).where(Member.user_id == int(session.user_id), Member.deleted_at.is_(None))
     ).scalar_one_or_none()
-    if not member:
+    if not member or is_member_hidden_from_viewer(db, member, session.role):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member profile not linked")
     return member.id
+
+
+def get_member_service(
+    db: Session = Depends(get_db),
+    session: SessionPayload = Depends(get_current_session),
+) -> MemberService:
+    return MemberService(db, viewer_role=session.role)
+
+
+def get_invoice_service(
+    db: Session = Depends(get_db),
+    session: SessionPayload = Depends(get_current_session),
+) -> InvoiceService:
+    return InvoiceService(db, viewer_role=session.role)
+
+
+def get_member_export_service(
+    db: Session = Depends(get_db),
+    session: SessionPayload = Depends(get_current_session),
+) -> MemberExportService:
+    return MemberExportService(db, viewer_role=session.role)
+
+
+def get_trainer_service(
+    db: Session = Depends(get_db),
+    session: SessionPayload = Depends(get_current_session),
+):
+    from services.trainer_service import TrainerService
+
+    return TrainerService(db, viewer_role=session.role)
+
+
+def get_attendance_service(
+    db: Session = Depends(get_db),
+    session: SessionPayload = Depends(get_current_session),
+):
+    from services.attendance_service import AttendanceService
+
+    return AttendanceService(db, viewer_role=session.role)
+
+
+def get_subscription_service(
+    db: Session = Depends(get_db),
+    session: SessionPayload = Depends(get_current_session),
+):
+    from services.subscription_service import SubscriptionService
+
+    return SubscriptionService(db, viewer_role=session.role)
+
+
+def get_body_assessment_service(
+    db: Session = Depends(get_db),
+    session: SessionPayload = Depends(get_current_session),
+):
+    from services.body_assessment_service import BodyAssessmentService
+
+    return BodyAssessmentService(db, viewer_role=session.role)

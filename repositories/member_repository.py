@@ -6,6 +6,7 @@ from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
+from core.member_visibility import apply_member_visibility_to_statement
 from models import Member
 
 
@@ -37,12 +38,20 @@ def member_search_filter(search: str | None) -> ColumnElement[bool] | None:
 class MemberRepository:
     """Repository for member persistence operations."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
         self.db = db
+        self.viewer_role = viewer_role
+
+    def _apply_visibility(self, statement: Select) -> Select:
+        return apply_member_visibility_to_statement(statement, self.viewer_role)
 
     def list_members(self, *, page: int, page_size: int, search: str | None) -> tuple[list[Member], int]:
-        query: Select[tuple[Member]] = select(Member).where(Member.deleted_at.is_(None))
-        count_query = select(func.count(Member.id)).where(Member.deleted_at.is_(None))
+        query: Select[tuple[Member]] = self._apply_visibility(
+            select(Member).where(Member.deleted_at.is_(None))
+        )
+        count_query = self._apply_visibility(
+            select(func.count(Member.id)).where(Member.deleted_at.is_(None))
+        )
 
         search_filter = member_search_filter(search)
         if search_filter is not None:
@@ -63,7 +72,9 @@ class MemberRepository:
         return members, total_items
 
     def list_members_matching_search(self, search: str | None) -> list[Member]:
-        query: Select[tuple[Member]] = select(Member).where(Member.deleted_at.is_(None))
+        query: Select[tuple[Member]] = self._apply_visibility(
+            select(Member).where(Member.deleted_at.is_(None))
+        )
         search_filter = member_search_filter(search)
         if search_filter is not None:
             query = query.where(search_filter)
@@ -73,7 +84,9 @@ class MemberRepository:
 
     def list_member_ids_matching_search(self, search: str | None) -> list[int]:
         """Return non-deleted member IDs matching search (newest first). IDs only."""
-        query: Select[tuple[int]] = select(Member.id).where(Member.deleted_at.is_(None))
+        query: Select[tuple[int]] = self._apply_visibility(
+            select(Member.id).where(Member.deleted_at.is_(None))
+        )
         search_filter = member_search_filter(search)
         if search_filter is not None:
             query = query.where(search_filter)
@@ -86,7 +99,9 @@ class MemberRepository:
             return []
         members = list(
             self.db.execute(
-                select(Member).where(Member.id.in_(member_ids), Member.deleted_at.is_(None))
+                self._apply_visibility(
+                    select(Member).where(Member.id.in_(member_ids), Member.deleted_at.is_(None))
+                )
             )
             .scalars()
             .all()
@@ -95,11 +110,13 @@ class MemberRepository:
         return [by_id[member_id] for member_id in member_ids if member_id in by_id]
 
     def list_non_deleted_members(self) -> list[Member]:
-        statement = select(Member).where(Member.deleted_at.is_(None)).order_by(Member.id.asc())
+        statement = self._apply_visibility(
+            select(Member).where(Member.deleted_at.is_(None)).order_by(Member.id.asc())
+        )
         return list(self.db.execute(statement).scalars().all())
 
     def list_members_for_trainer(self, trainer_id: int) -> list[Member]:
-        statement = (
+        statement = self._apply_visibility(
             select(Member)
             .where(
                 Member.deleted_at.is_(None),
@@ -110,9 +127,11 @@ class MemberRepository:
         return list(self.db.execute(statement).scalars().all())
 
     def count_members_for_trainer(self, trainer_id: int) -> int:
-        statement = select(func.count(Member.id)).where(
-            Member.deleted_at.is_(None),
-            Member.trainer_id == trainer_id,
+        statement = self._apply_visibility(
+            select(func.count(Member.id)).where(
+                Member.deleted_at.is_(None),
+                Member.trainer_id == trainer_id,
+            )
         )
         return int(self.db.execute(statement).scalar_one())
 
@@ -124,9 +143,11 @@ class MemberRepository:
         limit: int = 20,
     ) -> list[Member]:
         """Active members available to assign (optionally excluding already on this trainer)."""
-        query: Select[tuple[Member]] = select(Member).where(
-            Member.deleted_at.is_(None),
-            Member.status == "active",
+        query: Select[tuple[Member]] = self._apply_visibility(
+            select(Member).where(
+                Member.deleted_at.is_(None),
+                Member.status == "active",
+            )
         )
         if exclude_trainer_id is not None:
             query = query.where(
@@ -140,7 +161,9 @@ class MemberRepository:
         )
 
     def get_member_by_id(self, member_id: int) -> Member | None:
-        statement = select(Member).where(Member.id == member_id, Member.deleted_at.is_(None))
+        statement = self._apply_visibility(
+            select(Member).where(Member.id == member_id, Member.deleted_at.is_(None))
+        )
         return self.db.execute(statement).scalar_one_or_none()
 
     def get_member_by_id_any_status(self, member_id: int) -> Member | None:

@@ -11,7 +11,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from database import get_db
-from dependencies import get_current_session, require_admin_access, require_super_admin
+from dependencies import (
+    get_attendance_service,
+    get_current_session,
+    get_invoice_service,
+    get_member_export_service,
+    get_member_service,
+    get_subscription_service,
+    get_trainer_service,
+    require_admin_access,
+    require_super_admin,
+)
+from services.auth_service import SessionPayload
 from models import User
 from schemas.profile import AdminProfileResponse
 from schemas.admin_user import AdminCreateRequest, AdminUserOperationResponse, AdminUserResponse
@@ -101,6 +112,7 @@ from services.device_service import (
     DeviceValidationError,
 )
 from services.report_service import ReportService
+from core.device_member_visibility import device_user_visible_to_viewer, visible_member_ids_for_device_users
 from core.device_time import to_device_local
 from services.attendance_service import AttendanceService, RETENTION_DAYS
 from services.invoice_service import (
@@ -274,7 +286,10 @@ def get_device_status() -> DeviceStatusResponse:
 
 
 @router.get("/device/users", response_model=DeviceUsersResponse)
-def get_device_users() -> DeviceUsersResponse:
+def get_device_users(
+    session: SessionPayload = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> DeviceUsersResponse:
     """Return the current user list from the configured ZKTeco device."""
     service = DeviceService()
 
@@ -288,6 +303,9 @@ def get_device_users() -> DeviceUsersResponse:
         except DeviceOperationError as exc:
             _raise_device_http_exception(exc)
 
+    visible_member_ids = visible_member_ids_for_device_users(
+        db, [user.user_id for user in users], session.role
+    )
     return DeviceUsersResponse(
         message="ZKTeco device users fetched successfully",
         data=[
@@ -299,6 +317,7 @@ def get_device_users() -> DeviceUsersResponse:
                 card=user.card,
             )
             for user in users
+            if device_user_visible_to_viewer(db, user.user_id, session.role, visible_member_ids)
         ],
     )
 
@@ -306,6 +325,8 @@ def get_device_users() -> DeviceUsersResponse:
 @router.get("/device/attendance", response_model=DeviceAttendanceResponse)
 def get_device_attendance(
     limit: int | None = Query(None, ge=1, le=1000, description="Optional maximum records from latest attendance logs"),
+    session: SessionPayload = Depends(get_current_session),
+    db: Session = Depends(get_db),
 ) -> DeviceAttendanceResponse:
     """Return attendance records from the configured ZKTeco device."""
     service = DeviceService()
@@ -320,6 +341,9 @@ def get_device_attendance(
         except DeviceOperationError as exc:
             _raise_device_http_exception(exc)
 
+    visible_member_ids = visible_member_ids_for_device_users(
+        db, [row.user_id for row in rows], session.role
+    )
     return DeviceAttendanceResponse(
         message="ZKTeco attendance fetched successfully",
         data=[
@@ -331,6 +355,7 @@ def get_device_attendance(
                 punch=row.punch,
             )
             for row in rows
+            if device_user_visible_to_viewer(db, row.user_id, session.role, visible_member_ids)
         ],
     )
 
@@ -339,11 +364,10 @@ def get_device_attendance(
 def upsert_member_device_mapping(
     member_id: int,
     payload: MemberDeviceMappingRequest,
+    member_service: MemberService = Depends(get_member_service),
     db: Session = Depends(get_db),
 ) -> MemberDeviceMappingResponse:
     """Link a member profile to device identifiers, optionally pushing to the physical device."""
-    member_service = MemberService(db)
-
     try:
         member = member_service.get_member_or_raise(member_id)
     except MemberNotFoundError as exc:
@@ -412,10 +436,10 @@ def upsert_member_device_mapping(
 def clear_member_device_mapping(
     member_id: int,
     payload: MemberDeviceUnlinkRequest,
+    member_service: MemberService = Depends(get_member_service),
     db: Session = Depends(get_db),
 ) -> MemberDeviceMappingResponse:
     """Unlink a member profile from device identifiers, optionally deleting the user from device."""
-    member_service = MemberService(db)
 
     try:
         member = member_service.get_member_or_raise(member_id)
@@ -463,12 +487,11 @@ def get_members(
         None,
         description="Sort order: expiry (soonest membership end date first). Default is newest members first.",
     ),
-    db: Session = Depends(get_db),
+    service: MemberService = Depends(get_member_service),
 ) -> MemberListResponse:
     """
     Get paginated list of members.
     """
-    service = MemberService(db)
     try:
         members, total_items, summaries = service.list_members(
             page=page,
@@ -497,9 +520,9 @@ def get_members(
 
 
 @router.get("/members/export")
-def export_members(db: Session = Depends(get_db)) -> Response:
+def export_members(export_service: MemberExportService = Depends(get_member_export_service)) -> Response:
     """Download all members as Excel, sorted by membership end date (soonest first)."""
-    workbook_bytes = MemberExportService(db).build_xlsx()
+    workbook_bytes = export_service.build_xlsx()
     filename = f"vyon-members-{date.today().isoformat()}.xlsx"
     return Response(
         content=workbook_bytes,
@@ -509,11 +532,14 @@ def export_members(db: Session = Depends(get_db)) -> Response:
 
 
 @router.get("/members/{member_id}", response_model=MemberOperationResponse)
-def get_member_by_id(member_id: int, db: Session = Depends(get_db)) -> MemberOperationResponse:
-    service = MemberService(db)
-    member = service.repository.get_member_by_id(member_id)
-    if not member:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member not found")
+def get_member_by_id(
+    member_id: int,
+    service: MemberService = Depends(get_member_service),
+) -> MemberOperationResponse:
+    try:
+        member = service.get_member_or_raise(member_id)
+    except MemberNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     return MemberOperationResponse(
         message="Member details",
@@ -522,11 +548,13 @@ def get_member_by_id(member_id: int, db: Session = Depends(get_db)) -> MemberOpe
 
 
 @router.post("/members", response_model=MemberOperationResponse, status_code=status.HTTP_201_CREATED)
-def create_member(payload: MemberCreateRequest, db: Session = Depends(get_db)) -> MemberOperationResponse:
+def create_member(
+    payload: MemberCreateRequest,
+    service: MemberService = Depends(get_member_service),
+) -> MemberOperationResponse:
     """
     Create a new member.
     """
-    service = MemberService(db)
 
     try:
         member = service.create_member(payload)
@@ -543,12 +571,11 @@ def create_member(payload: MemberCreateRequest, db: Session = Depends(get_db)) -
 def update_member(
     member_id: int,
     payload: MemberUpdateRequest,
-    db: Session = Depends(get_db),
+    service: MemberService = Depends(get_member_service),
 ) -> MemberOperationResponse:
     """
     Update an existing member.
     """
-    service = MemberService(db)
 
     try:
         member = service.update_member(member_id, payload)
@@ -564,11 +591,13 @@ def update_member(
 
 
 @router.delete("/members/{member_id}", response_model=MemberDeleteResponse)
-def delete_member(member_id: int, db: Session = Depends(get_db)) -> MemberDeleteResponse:
+def delete_member(
+    member_id: int,
+    service: MemberService = Depends(get_member_service),
+) -> MemberDeleteResponse:
     """
     Soft-delete a member and permanently remove associated memberships/invoices.
     """
-    service = MemberService(db)
 
     try:
         service.delete_member(member_id)
@@ -615,10 +644,9 @@ def update_plan_price(
 def assign_member_subscription(
     member_id: int,
     payload: AssignSubscriptionRequest,
-    db: Session = Depends(get_db),
+    service: SubscriptionService = Depends(get_subscription_service),
 ) -> SubscriptionOperationResponse:
     """Assign a membership subscription to a member."""
-    service = SubscriptionService(db)
 
     try:
         subscription, notifications = service.assign_subscription(
@@ -657,10 +685,9 @@ def assign_member_subscription(
 def convert_member_membership(
     member_id: int,
     payload: ConvertMembershipRequest,
-    db: Session = Depends(get_db),
+    service: SubscriptionService = Depends(get_subscription_service),
 ) -> SubscriptionOperationResponse:
     """Convert membership: pause current effective plan and start the new plan immediately."""
-    service = SubscriptionService(db)
 
     try:
         subscription, notifications = service.convert_membership(
@@ -697,10 +724,9 @@ def convert_member_membership(
 def change_subscription_plan(
     subscription_id: int,
     payload: ChangeSubscriptionPlanRequest,
-    db: Session = Depends(get_db),
+    service: SubscriptionService = Depends(get_subscription_service),
 ) -> SubscriptionOperationResponse:
     """Change the membership plan on an existing subscription."""
-    service = SubscriptionService(db)
 
     try:
         subscription = service.change_subscription_plan(
@@ -734,15 +760,13 @@ def change_subscription_plan(
 )
 def cancel_subscription(
     subscription_id: int,
-    db: Session = Depends(get_db),
+    service: SubscriptionService = Depends(get_subscription_service),
 ) -> CancelSubscriptionResponse:
     """
     Immediately cancel the effective active subscription and resume any paused predecessor.
 
     Historical invoices are unchanged. Idempotent when the subscription is already cancelled.
     """
-    service = SubscriptionService(db)
-
     try:
         subscription = service.cancel_subscription(subscription_id=subscription_id)
     except SubscriptionLookupError as exc:
@@ -757,11 +781,15 @@ def cancel_subscription(
 
 
 @router.get("/members/{member_id}/subscriptions", response_model=MemberSubscriptionsResponse)
-def get_member_subscriptions(member_id: int, db: Session = Depends(get_db)) -> MemberSubscriptionsResponse:
+def get_member_subscriptions(
+    member_id: int,
+    member_service: MemberService = Depends(get_member_service),
+    service: SubscriptionService = Depends(get_subscription_service),
+) -> MemberSubscriptionsResponse:
     """Get all subscriptions for a specific member."""
-    service = SubscriptionService(db)
 
     try:
+        member_service.get_member_or_raise(member_id)
         subscriptions = service.get_member_subscriptions(member_id)
     except SubscriptionMemberNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -774,10 +802,11 @@ def get_expiring_subscriptions(
     days: int = Query(7, ge=1, le=90, description="Lookahead window in days"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(10, ge=1, le=500, description="Items per page"),
+    session: SessionPayload = Depends(get_current_session),
     db: Session = Depends(get_db),
 ) -> ExpiringSubscriptionsResponse:
     """Get active subscriptions expiring within the configured window."""
-    service = SubscriptionService(db)
+    service = SubscriptionService(db, viewer_role=session.role)
     result = service.get_expiring_subscriptions(days=days, page=page, page_size=page_size)
 
     total_pages = result.total_items // page_size + (1 if result.total_items % page_size else 0)
@@ -800,10 +829,11 @@ def get_expiring_subscriptions(
 @router.get("/subscriptions/expiring/export")
 def export_expiring_subscriptions(
     days: int = Query(30, ge=1, le=90, description="Lookahead window in days"),
+    session: SessionPayload = Depends(get_current_session),
     db: Session = Depends(get_db),
 ) -> Response:
     """Download Excel of all active subscriptions expiring within the window."""
-    service = SubscriptionService(db)
+    service = SubscriptionService(db, viewer_role=session.role)
     content = service.build_expiring_subscriptions_xlsx(days=days)
     filename = f"expiring-subscriptions-next-{days}-days.xlsx"
     return Response(
@@ -814,13 +844,15 @@ def export_expiring_subscriptions(
 
 
 @router.get("/subscriptions/{subscription_id:int}", response_model=SubscriptionOperationResponse)
-def get_subscription_by_id(subscription_id: int, db: Session = Depends(get_db)) -> SubscriptionOperationResponse:
+def get_subscription_by_id(
+    subscription_id: int,
+    service: SubscriptionService = Depends(get_subscription_service),
+) -> SubscriptionOperationResponse:
     """Get a subscription record by id."""
-    service = SubscriptionService(db)
-
-    subscription = service.repo.get_subscription_by_id(subscription_id)
-    if not subscription:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found")
+    try:
+        subscription = service._subscription_visible_or_raise(subscription_id)
+    except SubscriptionLookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found") from exc
 
     return SubscriptionOperationResponse(
         message="Subscription details",
@@ -836,11 +868,9 @@ def get_subscription_by_id(subscription_id: int, db: Session = Depends(get_db)) 
 def capture_subscription_payment(
     subscription_id: int,
     payload: CapturePaymentRequest,
-    db: Session = Depends(get_db),
+    service: InvoiceService = Depends(get_invoice_service),
 ) -> CapturePaymentResponse:
     """Capture payment details for a subscription and generate invoice PDF."""
-    service = InvoiceService(db)
-
     try:
         invoice = service.capture_payment_for_subscription(subscription_id=subscription_id, payload=payload)
     except SubscriptionNotFoundError as exc:
@@ -854,19 +884,23 @@ def capture_subscription_payment(
 
 
 @router.get("/reports/summary", response_model=ReportsSummaryResponse)
-def get_reports_summary(db: Session = Depends(get_db)) -> ReportsSummaryResponse:
+def get_reports_summary(
+    session: SessionPayload = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> ReportsSummaryResponse:
     """Get live summary metrics for reports module."""
-    summary = ReportService(db).get_summary()
+    summary = ReportService(db, viewer_role=session.role).get_summary()
     return ReportsSummaryResponse(message="Reports summary", data=summary)
 
 
 @router.patch("/reports/target-revenue", response_model=UpdateTargetRevenueResponse)
 def update_target_revenue(
     payload: UpdateTargetRevenueRequest,
+    session: SessionPayload = Depends(get_current_session),
     db: Session = Depends(get_db),
 ) -> UpdateTargetRevenueResponse:
     """Update editable target revenue used by Reports."""
-    summary = ReportService(db).update_target_revenue(payload.target_revenue)
+    summary = ReportService(db, viewer_role=session.role).update_target_revenue(payload.target_revenue)
     return UpdateTargetRevenueResponse(message="Target revenue updated", data=summary)
 
 
@@ -884,7 +918,7 @@ def _parse_attendance_person_type(person_type: str) -> str:
 def get_daily_attendance(
     day: str = Query(..., description="Date in YYYY-MM-DD"),
     person_type: str = Query("trainer", description="trainer or member"),
-    db: Session = Depends(get_db),
+    attendance: AttendanceService = Depends(get_attendance_service),
 ) -> DailyAttendanceResponse:
     """Check-ins for a single day (first punch per person)."""
     from datetime import date as date_cls
@@ -895,7 +929,7 @@ def get_daily_attendance(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid date") from exc
 
     normalized = _parse_attendance_person_type(person_type)
-    rows = AttendanceService(db).get_daily_attendance(parsed_day, normalized)
+    rows = attendance.get_daily_attendance(parsed_day, normalized)
     label = "trainer" if normalized == "trainer" else "member"
     return DailyAttendanceResponse(
         message=f"Daily {label} attendance",
@@ -921,7 +955,7 @@ def get_daily_attendance_detail(
     day: str = Query(..., description="Date in YYYY-MM-DD"),
     person_type: str = Query(..., description="trainer or member"),
     person_id: int = Query(..., ge=1),
-    db: Session = Depends(get_db),
+    attendance: AttendanceService = Depends(get_attendance_service),
 ) -> DailyAttendanceDetailResponse:
     """All biometric punches for one person on a gym-local day."""
     from datetime import date as date_cls
@@ -932,19 +966,18 @@ def get_daily_attendance_detail(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid date") from exc
 
     normalized = _parse_attendance_person_type(person_type)
-    service = AttendanceService(db)
-    summary_rows = service.get_daily_attendance(parsed_day, normalized)
+    summary_rows = attendance.get_daily_attendance(parsed_day, normalized)
     person_name = next(
         (row.person_name for row in summary_rows if row.person_id == person_id),
         None,
     )
     if person_name is None:
-        punches = service.get_person_day_punches(parsed_day, normalized, person_id)
+        punches = attendance.get_person_day_punches(parsed_day, normalized, person_id)
         if not punches:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No attendance for this person on this day")
         person_name = f"{'Trainer' if normalized == 'trainer' else 'Member'} #{person_id}"
     else:
-        punches = service.get_person_day_punches(parsed_day, normalized, person_id)
+        punches = attendance.get_person_day_punches(parsed_day, normalized, person_id)
 
     return DailyAttendanceDetailResponse(
         message="Daily attendance detail",
@@ -968,11 +1001,11 @@ def get_monthly_attendance(
     year: int = Query(..., ge=2020, le=2100),
     month: int = Query(..., ge=1, le=12),
     person_type: str = Query("trainer", description="trainer or member"),
-    db: Session = Depends(get_db),
+    attendance: AttendanceService = Depends(get_attendance_service),
 ) -> MonthlyAttendanceResponse:
     """Monthly attendance summary."""
     normalized = _parse_attendance_person_type(person_type)
-    rows = AttendanceService(db).get_monthly_summary(year, month, normalized)
+    rows = attendance.get_monthly_summary(year, month, normalized)
     label = "trainer" if normalized == "trainer" else "member"
     return MonthlyAttendanceResponse(
         message=f"Monthly {label} attendance",
@@ -999,7 +1032,7 @@ def export_monthly_attendance(
     year: int = Query(..., ge=2020, le=2100),
     month: int = Query(..., ge=1, le=12),
     person_type: str = Query("trainer", description="trainer or member"),
-    db: Session = Depends(get_db),
+    attendance: AttendanceService = Depends(get_attendance_service),
 ) -> Response:
     """Download attendance CSV for a month within the retention window."""
     from datetime import date as date_cls
@@ -1021,7 +1054,7 @@ def export_monthly_attendance(
         )
 
     normalized = _parse_attendance_person_type(person_type)
-    csv_text = AttendanceService(db).build_month_csv(year, month, normalized)
+    csv_text = attendance.build_month_csv(year, month, normalized)
     filename = f"{normalized}-attendance-{year}-{month:02d}.csv"
     return Response(
         content=csv_text,
@@ -1034,7 +1067,7 @@ def export_monthly_attendance(
 def export_daily_attendance(
     day: str = Query(..., description="Date in YYYY-MM-DD"),
     person_type: str = Query("trainer", description="trainer or member"),
-    db: Session = Depends(get_db),
+    attendance: AttendanceService = Depends(get_attendance_service),
 ) -> Response:
     """Download attendance CSV for a single gym-local day."""
     from datetime import date as date_cls, timedelta
@@ -1053,7 +1086,7 @@ def export_daily_attendance(
         )
 
     normalized = _parse_attendance_person_type(person_type)
-    csv_text = AttendanceService(db).build_day_csv(parsed_day, normalized)
+    csv_text = attendance.build_day_csv(parsed_day, normalized)
     filename = f"{normalized}-attendance-{parsed_day.isoformat()}.csv"
     return Response(
         content=csv_text,
@@ -1083,10 +1116,9 @@ def get_invoices(
     page_size: int = Query(10, ge=1, le=500, description="Items per page"),
     status_filter: str | None = Query(None, alias="status", description="Invoice status filter"),
     member_id: int | None = Query(None, ge=1, description="Filter by member id"),
-    db: Session = Depends(get_db),
+    service: InvoiceService = Depends(get_invoice_service),
 ) -> InvoiceListResponse:
     """Get paginated invoices with optional filters."""
-    service = InvoiceService(db)
     invoices, total_items = service.list_invoices(
         page=page,
         page_size=page_size,
@@ -1111,9 +1143,11 @@ def get_invoices(
 
 
 @router.get("/invoices/{invoice_id}", response_model=InvoiceOperationResponse)
-def get_invoice_by_id(invoice_id: int, db: Session = Depends(get_db)) -> InvoiceOperationResponse:
+def get_invoice_by_id(
+    invoice_id: int,
+    service: InvoiceService = Depends(get_invoice_service),
+) -> InvoiceOperationResponse:
     """Get invoice details by id."""
-    service = InvoiceService(db)
 
     try:
         invoice = service.get_invoice(invoice_id)
@@ -1124,9 +1158,11 @@ def get_invoice_by_id(invoice_id: int, db: Session = Depends(get_db)) -> Invoice
 
 
 @router.get("/invoices/{invoice_id}/download")
-def download_invoice(invoice_id: int, db: Session = Depends(get_db)) -> FileResponse:
+def download_invoice(
+    invoice_id: int,
+    service: InvoiceService = Depends(get_invoice_service),
+) -> FileResponse:
     """Download generated invoice PDF."""
-    service = InvoiceService(db)
 
     try:
         pdf_path = service.get_invoice_pdf_path(invoice_id)
@@ -1144,10 +1180,9 @@ def download_invoice(invoice_id: int, db: Session = Depends(get_db)) -> FileResp
 def update_invoice_status(
     invoice_id: int,
     payload: InvoiceStatusUpdateRequest,
-    db: Session = Depends(get_db),
+    service: InvoiceService = Depends(get_invoice_service),
 ) -> InvoiceOperationResponse:
     """Update invoice payment status."""
-    service = InvoiceService(db)
 
     try:
         invoice, notifications = service.update_invoice_status(invoice_id, payload.status)
@@ -1164,9 +1199,11 @@ def update_invoice_status(
 
 
 @router.post("/invoices/{invoice_id}/resend", response_model=InvoiceOperationResponse)
-def resend_invoice(invoice_id: int, db: Session = Depends(get_db)) -> InvoiceOperationResponse:
+def resend_invoice(
+    invoice_id: int,
+    service: InvoiceService = Depends(get_invoice_service),
+) -> InvoiceOperationResponse:
     """Resend invoice notifications over dummy email and SMS channels."""
-    service = InvoiceService(db)
 
     try:
         invoice, notifications = service.resend_invoice(invoice_id)
@@ -1181,9 +1218,8 @@ def resend_invoice(invoice_id: int, db: Session = Depends(get_db)) -> InvoiceOpe
 
 
 @router.get("/trainers", response_model=TrainerListResponse)
-def get_trainers(db: Session = Depends(get_db)) -> TrainerListResponse:
+def get_trainers(service: TrainerService = Depends(get_trainer_service)) -> TrainerListResponse:
     """Get list of all trainers."""
-    service = TrainerService(db)
     trainers = service.list_trainers()
 
     return TrainerListResponse(
@@ -1218,8 +1254,10 @@ def sync_trainers_to_devices(db: Session = Depends(get_db)) -> TrainerDeviceSync
 
 
 @router.get("/trainers/{trainer_id}", response_model=TrainerDetailOperationResponse)
-def get_trainer_by_id(trainer_id: int, db: Session = Depends(get_db)) -> TrainerDetailOperationResponse:
-    service = TrainerService(db)
+def get_trainer_by_id(
+    trainer_id: int,
+    service: TrainerService = Depends(get_trainer_service),
+) -> TrainerDetailOperationResponse:
     trainer = service.repository.get_trainer_by_id(trainer_id)
     if not trainer:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trainer not found")
@@ -1254,10 +1292,9 @@ def get_trainer_by_id(trainer_id: int, db: Session = Depends(get_db)) -> Trainer
 def search_assignable_members_for_trainer(
     trainer_id: int,
     search: str | None = Query(None, description="Search by name or mobile"),
-    db: Session = Depends(get_db),
+    service: TrainerService = Depends(get_trainer_service),
 ):
     """Search active members that can be assigned to this trainer."""
-    service = TrainerService(db)
     try:
         members = service.search_assignable_members(trainer_id, search=search)
     except TrainerNotFoundError as exc:
@@ -1286,10 +1323,9 @@ def search_assignable_members_for_trainer(
 def assign_member_to_trainer(
     trainer_id: int,
     payload: AssignMemberToTrainerRequest,
-    db: Session = Depends(get_db),
+    service: TrainerService = Depends(get_trainer_service),
 ) -> AssignMemberToTrainerResponse:
     """Assign a PT member to a trainer (brought by trainer or balanced assignment)."""
-    service = TrainerService(db)
     try:
         member = service.assign_member(trainer_id, payload.member_id)
     except TrainerNotFoundError as exc:
@@ -1318,10 +1354,9 @@ def assign_member_to_trainer(
 def unassign_member_from_trainer(
     trainer_id: int,
     member_id: int,
-    db: Session = Depends(get_db),
+    service: TrainerService = Depends(get_trainer_service),
 ) -> UnassignMemberFromTrainerResponse:
     """Remove a member from a trainer's PT list."""
-    service = TrainerService(db)
     try:
         service.unassign_member(trainer_id, member_id)
     except TrainerNotFoundError as exc:

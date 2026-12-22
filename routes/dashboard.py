@@ -6,7 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from database import get_db
-from dependencies import require_admin_access
+from dependencies import get_current_session, require_admin_access
+from services.auth_service import SessionPayload
 from schemas.dashboard import (
     AdminDashboardResponse,
     TrainerDashboardResponse,
@@ -25,6 +26,7 @@ router = APIRouter(prefix="/api/dashboard", tags=["Dashboard"])
     responses={200: {"description": "Admin dashboard data retrieved successfully"}}
 )
 def get_admin_dashboard(
+    session: SessionPayload = Depends(get_current_session),
     _session=Depends(require_admin_access),
     db: Session = Depends(get_db),
 ) -> AdminDashboardResponse:
@@ -34,7 +36,7 @@ def get_admin_dashboard(
     Returns:
         AdminDashboardResponse: Admin dashboard with statistics
     """
-    return DashboardService.get_admin_dashboard(db)
+    return DashboardService.get_admin_dashboard(db, viewer_role=session.role)
 
 
 @router.get(

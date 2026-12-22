@@ -95,10 +95,10 @@ class MemberExportRow:
 class MemberExportService:
     """Export members with current membership and invoice snapshot."""
 
-    def __init__(self, db: Session):
-        self.member_repo = MemberRepository(db)
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
+        self.member_repo = MemberRepository(db, viewer_role=viewer_role)
         self.subscription_repo = SubscriptionRepository(db)
-        self.invoice_repo = InvoiceRepository(db)
+        self.invoice_repo = InvoiceRepository(db, viewer_role=viewer_role)
 
     def build_xlsx(self) -> bytes:
         rows = self._build_rows()
