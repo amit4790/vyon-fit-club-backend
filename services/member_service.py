@@ -8,6 +8,7 @@ from datetime import date, datetime, timezone
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from core.roles import UserRole
 from models import Member
 from repositories import MemberRepository
 from schemas.member import MemberCreateRequest, MemberUpdateRequest
@@ -46,9 +47,10 @@ def _is_mobile_unique_violation(exc: IntegrityError) -> bool:
 class MemberService:
     """Service for member management operations."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = UserRole.SUPER_ADMIN.value):
         self.db = db
-        self.repository = MemberRepository(db)
+        self.viewer_role = viewer_role
+        self.repository = MemberRepository(db, viewer_role=viewer_role)
 
     def list_members(
         self,
@@ -63,7 +65,7 @@ class MemberService:
         if normalized_sort and normalized_sort not in {"expiry"}:
             raise ValueError("Invalid sort option")
 
-        export_service = MemberExportService(self.db)
+        export_service = MemberExportService(self.db, viewer_role=self.viewer_role)
 
         if not membership_status and not normalized_sort:
             members, total_items = self.repository.list_members(

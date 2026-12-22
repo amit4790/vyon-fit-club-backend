@@ -4,17 +4,21 @@ Invoice repository for payment persistence operations.
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, func, select, true
 from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.sql.elements import ColumnElement
 
+from core.member_visibility import member_id_visible_exists
 from models import Invoice, MembershipSubscription
 
 
 class InvoiceRepository:
     """Repository for invoice queries and mutations."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
         self.db = db
+        self.viewer_role = viewer_role
+
 
     def create_invoice(self, invoice: Invoice) -> Invoice:
         self.db.add(invoice)
@@ -31,6 +35,9 @@ class InvoiceRepository:
             )
             .where(Invoice.id == invoice_id)
         )
+        visibility = member_id_visible_exists(Invoice.member_id, self.viewer_role)
+        if visibility is not true():
+            statement = statement.where(visibility)
         return self.db.execute(statement).scalar_one_or_none()
 
     def get_latest_invoice_by_subscription_id(self, subscription_id: int) -> Invoice | None:
@@ -89,6 +96,11 @@ class InvoiceRepository:
             query = query.where(Invoice.member_id == member_id)
             count_query = count_query.where(Invoice.member_id == member_id)
 
+        visibility = member_id_visible_exists(Invoice.member_id, self.viewer_role)
+        if visibility is not true():
+            query = query.where(visibility)
+            count_query = count_query.where(visibility)
+
         total_items = self.db.execute(count_query).scalar_one()
         items = (
             self.db.execute(
@@ -102,28 +114,40 @@ class InvoiceRepository:
         return items, total_items
 
     def get_report_metrics(self) -> dict[str, int | float]:
-        total_invoices = self.db.execute(select(func.count(Invoice.id))).scalar_one()
-        paid_invoices = self.db.execute(
-            select(func.count(Invoice.id)).where(Invoice.status == "paid")
-        ).scalar_one()
-        partial_invoices = self.db.execute(
-            select(func.count(Invoice.id)).where(Invoice.status == "partial")
-        ).scalar_one()
-        pending_invoices = self.db.execute(
-            select(func.count(Invoice.id)).where(Invoice.status == "pending")
-        ).scalar_one()
+        visibility = member_id_visible_exists(Invoice.member_id, self.viewer_role)
 
+        def _count(*conditions):
+            parts = list(conditions)
+            if visibility is not true():
+                parts.append(visibility)
+            statement = select(func.count(Invoice.id))
+            if parts:
+                statement = statement.where(*parts)
+            return statement
+
+        total_invoices = self.db.execute(_count()).scalar_one()
+        paid_invoices = self.db.execute(_count(Invoice.status == "paid")).scalar_one()
+        partial_invoices = self.db.execute(_count(Invoice.status == "partial")).scalar_one()
+        pending_invoices = self.db.execute(_count(Invoice.status == "pending")).scalar_one()
+
+        collected_where = [Invoice.status == "paid"]
+        if visibility is not true():
+            collected_where.append(visibility)
         collected_revenue = self.db.execute(
-            select(func.coalesce(func.sum(Invoice.amount), 0)).where(Invoice.status == "paid")
+            select(func.coalesce(func.sum(Invoice.amount), 0)).where(*collected_where)
         ).scalar_one()
         outstanding_expr = func.coalesce(Invoice.outstanding_balance, Invoice.amount)
+        outstanding_where = [Invoice.status.in_(("pending", "partial"))]
+        if visibility is not true():
+            outstanding_where.append(visibility)
         outstanding_revenue = self.db.execute(
-            select(func.coalesce(func.sum(outstanding_expr), 0)).where(
-                Invoice.status.in_(("pending", "partial"))
-            )
+            select(func.coalesce(func.sum(outstanding_expr), 0)).where(*outstanding_where)
         ).scalar_one()
+        avg_where = []
+        if visibility is not true():
+            avg_where.append(visibility)
         average_invoice_value = self.db.execute(
-            select(func.coalesce(func.avg(Invoice.amount), 0))
+            select(func.coalesce(func.avg(Invoice.amount), 0)).where(*avg_where) if avg_where else select(func.coalesce(func.avg(Invoice.amount), 0))
         ).scalar_one()
 
         return {

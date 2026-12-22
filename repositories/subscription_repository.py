@@ -7,14 +7,16 @@ from datetime import date
 from sqlalchemy import Select, and_, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from core.member_visibility import apply_member_visibility_to_statement
 from models import Member, MembershipPlan, MembershipSubscription
 
 
 class SubscriptionRepository:
     """Repository for membership plan and subscription persistence operations."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
         self.db = db
+        self.viewer_role = viewer_role
 
     def get_active_plan_by_id(self, plan_id: int) -> MembershipPlan | None:
         statement = select(MembershipPlan).where(
@@ -37,6 +39,7 @@ class SubscriptionRepository:
 
     def get_member_by_id(self, member_id: int) -> Member | None:
         statement = select(Member).where(Member.id == member_id, Member.deleted_at.is_(None))
+        statement = apply_member_visibility_to_statement(statement, self.viewer_role)
         return self.db.execute(statement).scalar_one_or_none()
 
     def get_overlapping_active_subscription(
@@ -111,16 +114,23 @@ class SubscriptionRepository:
             MembershipSubscription.end_date <= to_date,
         )
 
-        query: Select[tuple[MembershipSubscription]] = (
+        query: Select[tuple[MembershipSubscription]] = apply_member_visibility_to_statement(
             select(MembershipSubscription)
+            .join(Member, Member.id == MembershipSubscription.member_id)
             .options(
                 joinedload(MembershipSubscription.member),
                 joinedload(MembershipSubscription.plan),
             )
-            .where(filters)
-            .order_by(MembershipSubscription.end_date.asc(), MembershipSubscription.id.asc())
+            .where(filters, Member.deleted_at.is_(None))
+            .order_by(MembershipSubscription.end_date.asc(), MembershipSubscription.id.asc()),
+            self.viewer_role,
         )
-        count_query = select(func.count(MembershipSubscription.id)).where(filters)
+        count_query = apply_member_visibility_to_statement(
+            select(func.count(MembershipSubscription.id))
+            .join(Member, Member.id == MembershipSubscription.member_id)
+            .where(filters, Member.deleted_at.is_(None)),
+            self.viewer_role,
+        )
 
         total_items = self.db.execute(count_query).scalar_one()
         subscriptions = (

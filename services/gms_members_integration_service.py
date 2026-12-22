@@ -75,7 +75,9 @@ def list_members_for_gms(
     if not expected or provided != expected:
         raise GmsMembersIntegrationAuthError()
 
-    service = MemberService(db)
+    from core.roles import UserRole
+
+    service = MemberService(db, viewer_role=UserRole.SUPER_ADMIN.value)
     try:
         members, total, summaries = service.list_members(
             page=payload.page,
@@ -262,7 +264,9 @@ def membership_eligibility_for_gms(
     )
 
     requested_ids = list(payload.member_ids)
-    member_repo = MemberRepository(db)
+    from core.roles import UserRole
+
+    member_repo = MemberRepository(db, viewer_role=UserRole.SUPER_ADMIN.value)
     subscription_repo = SubscriptionRepository(db)
 
     members = member_repo.list_members_by_ids(requested_ids)

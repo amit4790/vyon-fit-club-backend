@@ -45,7 +45,8 @@ from fastapi.routing import APIRoute
 from sqlalchemy.orm import Session
 
 from database import SessionLocal, get_db
-from dependencies import require_admin_access, require_super_admin
+from dependencies import get_member_service, require_admin_access, require_super_admin
+from services.member_service import MemberNotFoundError, MemberService
 from models import CommandStatus
 from services.push_device_service import (
     DeviceNotRegisteredError,
@@ -776,12 +777,18 @@ def sync_single_device_user(
     user_id: int,
     db: Session = Depends(get_db),
     _session=Depends(require_admin_access),
+    member_service: MemberService = Depends(get_member_service),
 ):
     """
     Re-sync one member (by VYON member id / device PIN) to a device.
     ADMIN and SUPER_ADMIN.
     """
     _require_push_enabled()
+
+    try:
+        member_service.get_member_or_raise(user_id)
+    except MemberNotFoundError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     service = PushDeviceService(db)
     try:

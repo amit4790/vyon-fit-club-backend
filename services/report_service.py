@@ -10,10 +10,10 @@ from schemas.report import ReportsSummaryData
 class ReportService:
     """Build report metrics from live production tables."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
         self.db = db
-        self.dashboard_repo = DashboardRepository(db)
-        self.invoice_repo = InvoiceRepository(db)
+        self.dashboard_repo = DashboardRepository(db, viewer_role=viewer_role)
+        self.invoice_repo = InvoiceRepository(db, viewer_role=viewer_role)
         self.settings_repo = BusinessSettingRepository(db)
 
     def get_summary(self) -> ReportsSummaryData:

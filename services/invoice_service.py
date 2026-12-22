@@ -12,8 +12,11 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from core.roles import UserRole
 from repositories.subscription_repository import SubscriptionRepository
 from repositories.invoice_repository import InvoiceRepository
+from services.member_service import MemberNotFoundError
+from services.member_visibility_service import MemberVisibilityService
 from schemas.invoice import CapturePaymentRequest, InvoiceResponse
 from services.invoice_pdf_service import InvoicePdfPayload, InvoicePdfService
 from services.notification_service import DeliveryResult, NotificationService
@@ -38,12 +41,20 @@ class InvalidPaymentAmountError(Exception):
 class InvoiceService:
     """Business logic for invoice querying and payment status updates."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = UserRole.SUPER_ADMIN.value):
         self.db = db
-        self.repo = InvoiceRepository(db)
+        self.viewer_role = viewer_role
+        self.repo = InvoiceRepository(db, viewer_role=viewer_role)
         self.subscription_repo = SubscriptionRepository(db)
         self.notifier = NotificationService()
         self.pdf_service = InvoicePdfService()
+        self._visibility = MemberVisibilityService(db, viewer_role=viewer_role)
+
+    def _require_visible_member(self, member_id: int) -> None:
+        try:
+            self._visibility.require_visible_member_id(member_id)
+        except MemberNotFoundError as exc:
+            raise InvoiceNotFoundError("Invoice not found") from exc
 
     @staticmethod
     def _money(value: Decimal | float | int) -> Decimal:
@@ -136,6 +147,8 @@ class InvoiceService:
         status: str | None,
         member_id: int | None,
     ) -> tuple[list[InvoiceResponse], int]:
+        if member_id is not None:
+            self._require_visible_member(member_id)
         rows, total_items = self.repo.list_invoices(
             page=page,
             page_size=page_size,
@@ -201,6 +214,11 @@ class InvoiceService:
         subscription = self.subscription_repo.get_subscription_by_id(subscription_id)
         if not subscription:
             raise SubscriptionNotFoundError("Subscription not found")
+
+        try:
+            self._visibility.require_visible_member_id(subscription.member_id)
+        except MemberNotFoundError as exc:
+            raise SubscriptionNotFoundError("Subscription not found") from exc
 
         invoice = self.repo.get_latest_invoice_by_subscription_id(subscription_id)
         if not invoice:

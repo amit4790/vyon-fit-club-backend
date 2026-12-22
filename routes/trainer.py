@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from dependencies import require_trainer_access
+from core.member_visibility import apply_member_visibility_to_statement
 from models import Member, User
 from schemas.trainer_mobile import TrainerMeData, TrainerMeResponse
 from services.auth_service import SessionPayload
@@ -25,9 +26,12 @@ def get_trainer_me(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trainer not found")
 
     assigned_count = db.scalar(
-        select(func.count()).select_from(Member).where(
-            Member.trainer_id == user.id,
-            Member.deleted_at.is_(None),
+        apply_member_visibility_to_statement(
+            select(func.count()).select_from(Member).where(
+                Member.trainer_id == user.id,
+                Member.deleted_at.is_(None),
+            ),
+            session.role,
         )
     ) or 0
 

@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from database import get_db
+from core.member_visibility import is_member_hidden_from_viewer
 from dependencies import require_linked_member_id, require_member_access
 from models import Member, User
 from schemas.member_body_assessment import (
@@ -32,7 +33,7 @@ def get_member_me(
     member = db.execute(
         select(Member).where(Member.user_id == user.id, Member.deleted_at.is_(None))
     ).scalar_one_or_none()
-    if not member:
+    if not member or is_member_hidden_from_viewer(db, member, session.role):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member profile not linked")
 
     return MemberMeResponse(

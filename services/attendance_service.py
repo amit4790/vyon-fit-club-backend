@@ -72,11 +72,11 @@ class AttendancePunchDetail:
 
 
 class AttendanceService:
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
         self.db = db
         self.repo = AttendancePunchRepository(db)
         self.trainer_repo = TrainerRepository(db)
-        self.member_repo = MemberRepository(db)
+        self.member_repo = MemberRepository(db, viewer_role=viewer_role)
 
     @staticmethod
     def _parse_attlog_lines(raw_payload: str) -> list[tuple[int, datetime, str]]:
@@ -222,12 +222,14 @@ class AttendanceService:
                 )
             else:
                 member = members.get(person_id)
+                if member is None:
+                    continue
                 rows.append(
                     DailyPunchRow(
                         person_id=person_id,
-                        person_name=member.full_name if member else f"Member #{person_id}",
+                        person_name=member.full_name,
                         specialization=None,
-                        phone_number=member.mobile_number if member else None,
+                        phone_number=member.mobile_number,
                         pin=punch.pin,
                         punched_at=punch.punched_at,
                         is_late=False,
@@ -239,6 +241,8 @@ class AttendanceService:
         self, day: date, person_type: str, person_id: int
     ) -> list[AttendancePunchDetail]:
         person_type = self._normalize_person_type(person_type)
+        if person_type == "member" and not self.member_repo.get_member_by_id(person_id):
+            return []
         start, end = gym_day_bounds_utc(day)
         punches = self.repo.list_punches(person_type=person_type, start_at=start, end_at=end)
         apply_late = person_type == "trainer"
@@ -312,12 +316,14 @@ class AttendanceService:
                 )
             else:
                 member = members.get(person_id)
+                if member is None:
+                    continue
                 rows.append(
                     MonthlyTrainerRow(
                         person_id=person_id,
-                        person_name=member.full_name if member else f"Member #{person_id}",
+                        person_name=member.full_name,
                         specialization=None,
-                        phone_number=member.mobile_number if member else None,
+                        phone_number=member.mobile_number,
                         days_present=bucket["days_present"],
                         on_time_days=bucket["on_time_days"],
                         late_days=bucket["late_days"],
@@ -363,14 +369,16 @@ class AttendanceService:
             )
             for punch in punches:
                 member = members.get(punch.person_id)
+                if member is None:
+                    continue
                 punched_at = to_device_local(punch.punched_at)
                 writer.writerow(
                     [
                         punched_at.date().isoformat(),
                         punched_at.strftime("%H:%M:%S"),
                         punch.person_id,
-                        member.full_name if member else f"Member #{punch.person_id}",
-                        member.mobile_number if member else "",
+                        member.full_name,
+                        member.mobile_number,
                         punch.pin,
                     ]
                 )
@@ -427,14 +435,16 @@ class AttendanceService:
             )
             for person_id, punch in sorted(first_by_person.items(), key=lambda item: item[1].punched_at):
                 member = members.get(person_id)
+                if member is None:
+                    continue
                 punched_at = to_device_local(punch.punched_at)
                 writer.writerow(
                     [
                         punched_at.date().isoformat(),
                         punched_at.strftime("%H:%M:%S"),
                         person_id,
-                        member.full_name if member else f"Member #{person_id}",
-                        member.mobile_number if member else "",
+                        member.full_name,
+                        member.mobile_number,
                         punch.pin,
                     ]
                 )

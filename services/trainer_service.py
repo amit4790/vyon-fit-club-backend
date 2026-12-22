@@ -42,10 +42,10 @@ class MemberAlreadyAssignedError(Exception):
 class TrainerService:
     """Service for trainer management operations."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
         self.db = db
         self.repository = TrainerRepository(db)
-        self.member_repository = MemberRepository(db)
+        self.member_repository = MemberRepository(db, viewer_role=viewer_role)
 
     def list_trainers(self) -> list[User]:
         return self.repository.list_trainers()

@@ -31,6 +31,7 @@ from services.membership_lifecycle_service import (
     MembershipLifecycleService,
 )
 from repositories.invoice_repository import InvoiceRepository
+from core.member_visibility import is_unrestricted_viewer_role
 from repositories.subscription_repository import SubscriptionRepository
 from schemas.subscription import (
     PlanFamilyResponse,
@@ -67,11 +68,21 @@ class ExpiringResult:
 class SubscriptionService:
     """Business logic for membership plans and subscriptions."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, viewer_role: str | None = None):
         self.db = db
-        self.repo = SubscriptionRepository(db)
+        self.viewer_role = viewer_role
+        self.repo = SubscriptionRepository(db, viewer_role=viewer_role)
         self.invoice_repo = InvoiceRepository(db)
         self.notifier = NotificationService()
+
+    def _subscription_visible_or_raise(self, subscription_id: int) -> MembershipSubscription:
+        row = self.repo.get_subscription_by_id(subscription_id)
+        if not row:
+            raise SubscriptionNotFoundError("Subscription not found")
+        if self.viewer_role is not None and not is_unrestricted_viewer_role(self.viewer_role):
+            if not self.repo.get_member_by_id(row.member_id):
+                raise SubscriptionNotFoundError("Subscription not found")
+        return row
 
     @staticmethod
     def _to_money(value: Decimal | float | int) -> Decimal:
@@ -610,9 +621,7 @@ class SubscriptionService:
         Tier changes on an effective membership must use ``convert_membership`` / assign with
         non-renew intent so the prior term is paused with preserved remaining days.
         """
-        row = self.repo.get_subscription_by_id(subscription_id)
-        if not row:
-            raise SubscriptionNotFoundError("Subscription not found")
+        row = self._subscription_visible_or_raise(subscription_id)
 
         if row.status not in {"active", "expired"}:
             raise SubscriptionConflictError("Only active or expired subscriptions can change plan")
@@ -728,9 +737,7 @@ class SubscriptionService:
 
         Does not delete or alter historical invoice rows for this or paused subscriptions.
         """
-        row = self.repo.get_subscription_by_id(subscription_id)
-        if not row:
-            raise SubscriptionNotFoundError("Subscription not found")
+        row = self._subscription_visible_or_raise(subscription_id)
 
         today = date.today()
         lifecycle = MembershipLifecycleService(self.db)
