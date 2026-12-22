@@ -92,6 +92,54 @@ class SubscriptionService:
         )
         return f"{duration_value} {unit_label}"
 
+    def _sync_pending_invoice_catalogue_placeholders(
+        self,
+        invoice: Invoice,
+        *,
+        catalogue_total: Decimal,
+        row: MembershipSubscription,
+    ) -> None:
+        """
+        Refresh list-price fields on an unpaid invoice when subscription catalogue pricing changes.
+
+        Never overwrites negotiated financial snapshots (partial/full payment or agreed final).
+        """
+        if invoice.status == "paid":
+            return
+
+        total_paid = self._to_money(invoice.total_paid if invoice.total_paid is not None else 0)
+        if total_paid > Decimal("0.00"):
+            return
+
+        agreed_final: Decimal | None = None
+        if invoice.final_amount_received is not None:
+            agreed_final = self._to_money(invoice.final_amount_received)
+
+        invoice.original_price = float(catalogue_total)
+        if agreed_final is not None and agreed_final > Decimal("0.00"):
+            invoice.final_amount_received = float(agreed_final)
+            invoice.amount = float(agreed_final)
+            outstanding = self._to_money(max(agreed_final - total_paid, Decimal("0.00")))
+            invoice.outstanding_balance = float(outstanding)
+            if outstanding <= Decimal("0.00"):
+                invoice.status = "paid"
+                row.payment_status = "paid"
+            else:
+                invoice.status = "pending"
+                row.payment_status = "pending"
+                invoice.paid_at = None
+            return
+
+        invoice.amount = float(catalogue_total)
+        invoice.final_amount_received = None
+        invoice.discount_amount = None
+        invoice.discount_percentage = None
+        invoice.gst_amount = None
+        invoice.outstanding_balance = float(catalogue_total)
+        invoice.status = "pending"
+        row.payment_status = "pending"
+        invoice.paid_at = None
+
     @classmethod
     def _format_combined_duration_label(
         cls,
@@ -475,6 +523,7 @@ class SubscriptionService:
             member_id=member_id,
             subscription_id=0,
             amount=float(total_amount),
+            original_price=float(total_amount),
             status="pending",
         )
 
@@ -657,23 +706,11 @@ class SubscriptionService:
 
         invoice = self.invoice_repo.get_latest_invoice_by_subscription_id(subscription_id)
         if invoice:
-            total_paid = self._to_money(invoice.total_paid if invoice.total_paid is not None else 0)
-            outstanding = self._to_money(max(total_amount - total_paid, Decimal("0.00")))
-            invoice.amount = float(total_amount)
-            invoice.original_price = float(total_amount)
-            invoice.final_amount_received = float(total_amount)
-            invoice.gst_amount = float(tax_amount)
-            invoice.outstanding_balance = float(outstanding)
-            if outstanding <= 0:
-                invoice.status = "paid"
-                row.payment_status = "paid"
-            elif total_paid > 0:
-                invoice.status = "partial"
-                row.payment_status = "partial"
-            else:
-                invoice.status = "pending"
-                row.payment_status = "pending"
-                invoice.paid_at = None
+            self._sync_pending_invoice_catalogue_placeholders(
+                invoice,
+                catalogue_total=total_amount,
+                row=row,
+            )
         else:
             row.payment_status = "pending"
 
