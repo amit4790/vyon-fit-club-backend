@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 
 class GmsMembersListRequest(BaseModel):
@@ -42,3 +42,72 @@ class GmsMembersListPagination(BaseModel):
 class GmsMembersListResponse(BaseModel):
     data: list[GmsIntegrationMemberItem]
     pagination: GmsMembersListPagination
+
+
+GmsIntegrationPaymentStatus = Literal["pending", "partial", "paid", "unknown"]
+
+
+class GmsMembershipEligibilityRequest(BaseModel):
+    """Batch membership eligibility lookup for Broadcast automation."""
+
+    gms_organization_slug: str = Field(..., min_length=1, max_length=64)
+    member_ids: list[StrictInt] = Field(...)
+
+    @field_validator("member_ids", mode="before")
+    @classmethod
+    def validate_member_ids_before_coercion(cls, value: object) -> list[int]:
+        """
+        Validate raw JSON list elements before Pydantic integer coercion.
+
+        ``list[StrictInt]`` alone still follows parsing order; this hook inspects
+        the original types (reject bool/float/str) then dedupes.
+        """
+        if not isinstance(value, list):
+            raise ValueError("member_ids must be a list")
+        seen: set[int] = set()
+        ordered: list[int] = []
+        for raw in value:
+            if type(raw) is bool:
+                raise ValueError("member_ids must be positive integers")
+            if type(raw) is not int:
+                raise ValueError("member_ids must be positive integers")
+            if raw <= 0:
+                raise ValueError("member_ids must be positive integers")
+            if raw in seen:
+                continue
+            seen.add(raw)
+            ordered.append(raw)
+        if not ordered:
+            raise ValueError("member_ids must not be empty")
+        if len(ordered) > 200:
+            raise ValueError("member_ids must not exceed 200 unique IDs")
+        return ordered
+
+
+class GmsMembershipEligibilityCurrentMembership(BaseModel):
+    subscription_id: int
+    status: str
+    start_date: date
+    end_date: date
+    payment_status: GmsIntegrationPaymentStatus
+
+
+class GmsMembershipEligibilityScheduledSuccessor(BaseModel):
+    subscription_id: int
+    status: str
+    start_date: date
+    end_date: date
+    payment_status: GmsIntegrationPaymentStatus
+    resume_after_subscription_id: int
+
+
+class GmsMembershipEligibilityMember(BaseModel):
+    member_id: int
+    member_status: Literal["active", "inactive"]
+    current_membership: GmsMembershipEligibilityCurrentMembership | None = None
+    scheduled_successors: list[GmsMembershipEligibilityScheduledSuccessor] = Field(default_factory=list)
+
+
+class GmsMembershipEligibilityResponse(BaseModel):
+    members: list[GmsMembershipEligibilityMember]
+    not_found_member_ids: list[int]
