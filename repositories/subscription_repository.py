@@ -191,6 +191,27 @@ class SubscriptionRepository:
         )
         return list(self.db.execute(statement).scalars().all())
 
+    def list_scheduled_successors_for_predecessor_ids(
+        self,
+        predecessor_ids: list[int],
+    ) -> list[MembershipSubscription]:
+        """Batch: scheduled subscriptions waiting on any of the given predecessor IDs."""
+        if not predecessor_ids:
+            return []
+        statement = (
+            select(MembershipSubscription)
+            .where(
+                MembershipSubscription.status == "scheduled",
+                MembershipSubscription.resume_after_subscription_id.in_(predecessor_ids),
+            )
+            .order_by(
+                MembershipSubscription.resume_after_subscription_id.asc(),
+                MembershipSubscription.start_date.asc(),
+                MembershipSubscription.id.asc(),
+            )
+        )
+        return list(self.db.execute(statement).scalars().all())
+
     def list_orphan_scheduled_ready(self, member_id: int, today: date) -> list[MembershipSubscription]:
         """Scheduled rows without a queue predecessor, eligible by original start date (legacy)."""
         statement = (

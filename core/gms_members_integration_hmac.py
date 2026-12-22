@@ -13,9 +13,13 @@ from core.gms_broadcast_sso_hmac import (
 )
 
 GMS_MEMBERS_LIST_PATH: Final = "/api/integrations/gms/members/list"
+GMS_MEMBERS_MEMBERSHIP_ELIGIBILITY_PATH: Final = (
+    "/api/integrations/gms/members/membership-eligibility"
+)
 
 __all__ = [
     "GMS_MEMBERS_LIST_PATH",
+    "GMS_MEMBERS_MEMBERSHIP_ELIGIBILITY_PATH",
     "build_canonical_request",
     "current_unix_timestamp",
     "generate_request_nonce",

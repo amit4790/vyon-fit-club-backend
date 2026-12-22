@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class GmsMembersListRequest(BaseModel):
@@ -42,3 +42,60 @@ class GmsMembersListPagination(BaseModel):
 class GmsMembersListResponse(BaseModel):
     data: list[GmsIntegrationMemberItem]
     pagination: GmsMembersListPagination
+
+
+GmsIntegrationPaymentStatus = Literal["pending", "partial", "paid", "unknown"]
+
+
+class GmsMembershipEligibilityRequest(BaseModel):
+    """Batch membership eligibility lookup for Broadcast automation."""
+
+    gms_organization_slug: str = Field(..., min_length=1, max_length=64)
+    member_ids: list[int] = Field(..., min_length=1, max_length=200)
+
+    @field_validator("member_ids")
+    @classmethod
+    def normalize_member_ids(cls, values: list[int]) -> list[int]:
+        if not values:
+            raise ValueError("member_ids must not be empty")
+        seen: set[int] = set()
+        ordered: list[int] = []
+        for raw in values:
+            if not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0:
+                raise ValueError("member_ids must be positive integers")
+            if raw in seen:
+                continue
+            seen.add(raw)
+            ordered.append(raw)
+        if len(ordered) > 200:
+            raise ValueError("member_ids must not exceed 200 unique IDs")
+        return ordered
+
+
+class GmsMembershipEligibilityCurrentMembership(BaseModel):
+    subscription_id: int
+    status: str
+    start_date: date
+    end_date: date
+    payment_status: GmsIntegrationPaymentStatus
+
+
+class GmsMembershipEligibilityScheduledSuccessor(BaseModel):
+    subscription_id: int
+    status: str
+    start_date: date
+    end_date: date
+    payment_status: GmsIntegrationPaymentStatus
+    resume_after_subscription_id: int
+
+
+class GmsMembershipEligibilityMember(BaseModel):
+    member_id: int
+    member_status: Literal["active", "inactive"]
+    current_membership: GmsMembershipEligibilityCurrentMembership | None = None
+    scheduled_successors: list[GmsMembershipEligibilityScheduledSuccessor] = Field(default_factory=list)
+
+
+class GmsMembershipEligibilityResponse(BaseModel):
+    members: list[GmsMembershipEligibilityMember]
+    not_found_member_ids: list[int]
