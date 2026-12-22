@@ -102,13 +102,19 @@ class SubscriptionService:
         """
         Refresh list-price placeholders on an unpaid, unnegotiated invoice when catalogue pricing changes.
 
-        Leaves paid invoices, partial collections, and pre-agreed financial snapshots untouched.
+        Leaves paid/partial invoices, prior collections, and pre-agreed financial snapshots untouched.
         """
-        if invoice.status == "paid":
+        if invoice.status in {"paid", "partial"}:
             return
 
         total_paid = self._to_money(invoice.total_paid if invoice.total_paid is not None else 0)
         if total_paid > Decimal("0.00"):
+            return
+
+        amount_paid_today = self._to_money(
+            invoice.amount_paid_today if invoice.amount_paid_today is not None else 0
+        )
+        if amount_paid_today > Decimal("0.00"):
             return
 
         if invoice.final_amount_received is not None:
