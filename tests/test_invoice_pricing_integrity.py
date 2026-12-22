@@ -305,6 +305,78 @@ def test_change_plan_preserves_legacy_partial_invoice_snapshot(db: Session, lega
     assert float(invoice.amount_paid_today or 0) == pytest.approx(expected["amount_paid_today"])
 
 
+def _apply_legacy_pending_with_amount_paid_snapshot(
+    invoice: Invoice,
+    *,
+    total_paid: float | None,
+) -> dict[str, float | str]:
+    snapshot = {
+        "original_price": 18000.0,
+        "final_amount_received": 12000.0,
+        "discount_amount": 6000.0,
+        "discount_percentage": 33.33,
+        "gst_amount": 571.43,
+        "amount": 12000.0,
+        "outstanding_balance": 7000.0,
+        "amount_paid_today": 5000.0,
+        "status": "pending",
+    }
+    invoice.original_price = snapshot["original_price"]
+    invoice.final_amount_received = snapshot["final_amount_received"]
+    invoice.discount_amount = snapshot["discount_amount"]
+    invoice.discount_percentage = snapshot["discount_percentage"]
+    invoice.gst_amount = snapshot["gst_amount"]
+    invoice.amount = snapshot["amount"]
+    invoice.outstanding_balance = snapshot["outstanding_balance"]
+    invoice.amount_paid_today = snapshot["amount_paid_today"]
+    invoice.status = snapshot["status"]
+    invoice.total_paid = total_paid
+    return snapshot
+
+
+@pytest.mark.parametrize(
+    "legacy_total_paid",
+    [0, None],
+    ids=["total_paid_zero", "total_paid_null"],
+)
+def test_change_plan_preserves_pending_legacy_amount_paid_today_snapshot(
+    db: Session,
+    legacy_total_paid,
+):
+    """Pending status with collections only in amount_paid_today (inconsistent legacy row)."""
+    plan_a = _seed_catalogue_plan(db, total_price=18000.0)
+    plan_b = _seed_catalogue_plan(db, total_price=21000.0)
+    member = _seed_member(db, "9300000010")
+    sub, _ = SubscriptionService(db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan_a.id,
+        start_date=date.today() - timedelta(days=400),
+        assignment_intent=ASSIGNMENT_INTENT_NEW,
+    )
+    _expire_subscription_for_plan_change(db, sub.id)
+
+    invoice = db.query(Invoice).filter_by(subscription_id=sub.id).one()
+    expected = _apply_legacy_pending_with_amount_paid_snapshot(invoice, total_paid=legacy_total_paid)
+    db.commit()
+
+    SubscriptionService(db).change_subscription_plan(
+        subscription_id=sub.id,
+        plan_id=plan_b.id,
+        duration_value=12,
+        duration_unit="months",
+    )
+    db.refresh(invoice)
+    assert invoice.status == expected["status"]
+    assert float(invoice.original_price or 0) == pytest.approx(expected["original_price"])
+    assert float(invoice.final_amount_received or 0) == pytest.approx(expected["final_amount_received"])
+    assert float(invoice.discount_amount or 0) == pytest.approx(expected["discount_amount"])
+    assert float(invoice.discount_percentage or 0) == pytest.approx(expected["discount_percentage"], abs=0.01)
+    assert float(invoice.gst_amount or 0) == pytest.approx(expected["gst_amount"], abs=0.01)
+    assert float(invoice.amount) == pytest.approx(expected["amount"])
+    assert float(invoice.outstanding_balance or 0) == pytest.approx(expected["outstanding_balance"])
+    assert float(invoice.amount_paid_today or 0) == pytest.approx(expected["amount_paid_today"])
+
+
 def test_change_plan_does_not_reset_partial_payment_snapshot(db: Session):
     plan = _seed_catalogue_plan(db, total_price=18000.0)
     member = _seed_member(db, "9300000007")
