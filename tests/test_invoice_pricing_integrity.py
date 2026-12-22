@@ -378,6 +378,36 @@ def test_change_plan_preserves_pending_legacy_amount_paid_today_snapshot(
     assert float(invoice.amount_paid_today or 0) == pytest.approx(expected["amount_paid_today"])
 
 
+def _apply_legacy_pending_amount_paid_today_guard_snapshot(
+    invoice: Invoice,
+    *,
+    total_paid: float | None,
+) -> dict[str, float | str | None]:
+    """Legacy row: no agreed final, but amount_paid_today records a prior collection."""
+    snapshot: dict[str, float | str | None] = {
+        "original_price": 18000.0,
+        "final_amount_received": None,
+        "discount_amount": 6000.0,
+        "discount_percentage": 33.33,
+        "gst_amount": 571.43,
+        "amount": 12000.0,
+        "outstanding_balance": 7000.0,
+        "amount_paid_today": 5000.0,
+        "status": "pending",
+    }
+    invoice.status = snapshot["status"]
+    invoice.original_price = snapshot["original_price"]
+    invoice.final_amount_received = snapshot["final_amount_received"]
+    invoice.discount_amount = snapshot["discount_amount"]
+    invoice.discount_percentage = snapshot["discount_percentage"]
+    invoice.gst_amount = snapshot["gst_amount"]
+    invoice.amount = snapshot["amount"]
+    invoice.outstanding_balance = snapshot["outstanding_balance"]
+    invoice.amount_paid_today = snapshot["amount_paid_today"]
+    invoice.total_paid = total_paid
+    return snapshot
+
+
 @pytest.mark.parametrize(
     "legacy_total_paid",
     [0, None],
@@ -388,8 +418,7 @@ def test_sync_pending_invoice_catalogue_placeholders_preserves_amount_paid_today
     legacy_total_paid,
 ):
     """
-    _sync_pending_invoice_catalogue_placeholders must not rewrite invoices where the only
-    collection signal is amount_paid_today (pending status, inconsistent total_paid).
+    Exercises the amount_paid_today > 0 guard (final_amount_received unset so agreed-final does not run).
     """
     plan = _seed_catalogue_plan(db, total_price=18000.0)
     member = _seed_member(db, "9300000011")
@@ -400,7 +429,10 @@ def test_sync_pending_invoice_catalogue_placeholders_preserves_amount_paid_today
         assignment_intent=ASSIGNMENT_INTENT_NEW,
     )
     invoice = db.query(Invoice).filter_by(subscription_id=sub.id).one()
-    expected = _apply_legacy_pending_with_amount_paid_snapshot(invoice, total_paid=legacy_total_paid)
+    expected = _apply_legacy_pending_amount_paid_today_guard_snapshot(
+        invoice,
+        total_paid=legacy_total_paid,
+    )
     db.commit()
 
     row = db.query(MembershipSubscription).filter_by(id=sub.id).one()
@@ -413,7 +445,7 @@ def test_sync_pending_invoice_catalogue_placeholders_preserves_amount_paid_today
 
     assert invoice.status == expected["status"]
     assert float(invoice.original_price or 0) == pytest.approx(expected["original_price"])
-    assert float(invoice.final_amount_received or 0) == pytest.approx(expected["final_amount_received"])
+    assert invoice.final_amount_received is None
     assert float(invoice.discount_amount or 0) == pytest.approx(expected["discount_amount"])
     assert float(invoice.discount_percentage or 0) == pytest.approx(expected["discount_percentage"], abs=0.01)
     assert float(invoice.gst_amount or 0) == pytest.approx(expected["gst_amount"], abs=0.01)
