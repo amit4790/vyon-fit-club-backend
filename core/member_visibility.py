@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import ColumnElement, and_, exists, or_, select, true
+from sqlalchemy import ColumnElement, Date, and_, cast, exists, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from core.roles import UserRole
@@ -27,6 +27,19 @@ CASH_PAID_MEMBER_VISIBILITY_EFFECTIVE_UTC = CASH_PAID_MEMBER_VISIBILITY_EFFECTIV
 INITIAL_PAYMENT_MODE_CASH = "cash"
 
 
+def _initial_recorded_payment_chronology():
+    """Sort key: payment_date when captured; otherwise calendar date of issued_at."""
+    return func.coalesce(Invoice.payment_date, cast(Invoice.issued_at, Date))
+
+
+def _initial_recorded_payment_order_by():
+    return (
+        _initial_recorded_payment_chronology().asc(),
+        Invoice.issued_at.asc(),
+        Invoice.id.asc(),
+    )
+
+
 def is_unrestricted_viewer_role(role: str | None) -> bool:
     return role == UserRole.SUPER_ADMIN.value
 
@@ -35,7 +48,7 @@ def first_recorded_payment_mode_expression() -> ColumnElement:
     """
     Correlated scalar subquery: payment_mode of the earliest captured payment on the member.
 
-    Recorded payment_mode is the first invoice (by paid_at, issued_at, id) with payment_mode set.
+    Recorded payment_mode is the first invoice (by payment_date, issued_at, id) with payment_mode set.
     """
     return (
         select(Invoice.payment_mode)
@@ -44,11 +57,7 @@ def first_recorded_payment_mode_expression() -> ColumnElement:
             Invoice.payment_mode.isnot(None),
             Invoice.payment_mode != "",
         )
-        .order_by(
-            Invoice.paid_at.asc().nulls_last(),
-            Invoice.issued_at.asc(),
-            Invoice.id.asc(),
-        )
+        .order_by(*_initial_recorded_payment_order_by())
         .limit(1)
         .correlate(Member)
         .scalar_subquery()
@@ -112,11 +121,7 @@ def is_member_hidden_from_viewer(db: Session, member: Member, role: str | None) 
                 Invoice.payment_mode.isnot(None),
                 Invoice.payment_mode != "",
             )
-            .order_by(
-                Invoice.paid_at.asc().nulls_last(),
-                Invoice.issued_at.asc(),
-                Invoice.id.asc(),
-            )
+            .order_by(*_initial_recorded_payment_order_by())
             .limit(1)
         )
         .scalar_one_or_none()

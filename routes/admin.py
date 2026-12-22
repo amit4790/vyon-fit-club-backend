@@ -791,7 +791,7 @@ def get_member_subscriptions(
     try:
         member_service.get_member_or_raise(member_id)
         subscriptions = service.get_member_subscriptions(member_id)
-    except SubscriptionMemberNotFoundError as exc:
+    except (MemberNotFoundError, SubscriptionMemberNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     return MemberSubscriptionsResponse(message="Member subscriptions", data=subscriptions)
