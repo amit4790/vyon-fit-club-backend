@@ -378,6 +378,54 @@ def test_change_plan_preserves_pending_legacy_amount_paid_today_snapshot(
     assert float(invoice.amount_paid_today or 0) == pytest.approx(expected["amount_paid_today"])
 
 
+@pytest.mark.parametrize(
+    "legacy_total_paid",
+    [0, None],
+    ids=["total_paid_zero", "total_paid_null"],
+)
+def test_sync_pending_invoice_catalogue_placeholders_preserves_amount_paid_today_legacy_collections(
+    db: Session,
+    legacy_total_paid,
+):
+    """
+    _sync_pending_invoice_catalogue_placeholders must not rewrite invoices where the only
+    collection signal is amount_paid_today (pending status, inconsistent total_paid).
+    """
+    plan = _seed_catalogue_plan(db, total_price=18000.0)
+    member = _seed_member(db, "9300000011")
+    sub, _ = SubscriptionService(db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        assignment_intent=ASSIGNMENT_INTENT_NEW,
+    )
+    invoice = db.query(Invoice).filter_by(subscription_id=sub.id).one()
+    expected = _apply_legacy_pending_with_amount_paid_snapshot(invoice, total_paid=legacy_total_paid)
+    db.commit()
+
+    row = db.query(MembershipSubscription).filter_by(id=sub.id).one()
+    SubscriptionService(db)._sync_pending_invoice_catalogue_placeholders(
+        invoice,
+        catalogue_total=Decimal("21000.00"),
+        row=row,
+    )
+    db.refresh(invoice)
+
+    assert invoice.status == expected["status"]
+    assert float(invoice.original_price or 0) == pytest.approx(expected["original_price"])
+    assert float(invoice.final_amount_received or 0) == pytest.approx(expected["final_amount_received"])
+    assert float(invoice.discount_amount or 0) == pytest.approx(expected["discount_amount"])
+    assert float(invoice.discount_percentage or 0) == pytest.approx(expected["discount_percentage"], abs=0.01)
+    assert float(invoice.gst_amount or 0) == pytest.approx(expected["gst_amount"], abs=0.01)
+    assert float(invoice.amount) == pytest.approx(expected["amount"])
+    assert float(invoice.outstanding_balance or 0) == pytest.approx(expected["outstanding_balance"])
+    assert float(invoice.amount_paid_today or 0) == pytest.approx(expected["amount_paid_today"])
+    if legacy_total_paid is None:
+        assert invoice.total_paid is None
+    else:
+        assert float(invoice.total_paid or 0) == pytest.approx(0.0)
+
+
 def test_change_plan_does_not_reset_partial_payment_snapshot(db: Session):
     plan = _seed_catalogue_plan(db, total_price=18000.0)
     member = _seed_member(db, "9300000007")
