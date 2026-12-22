@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 
 class GmsMembersListRequest(BaseModel):
@@ -51,28 +51,23 @@ class GmsMembershipEligibilityRequest(BaseModel):
     """Batch membership eligibility lookup for Broadcast automation."""
 
     gms_organization_slug: str = Field(..., min_length=1, max_length=64)
-    member_ids: list[int] = Field(..., min_length=1, max_length=200)
+    member_ids: list[StrictInt] = Field(...)
 
     @field_validator("member_ids", mode="before")
     @classmethod
-    def require_member_ids_list(cls, value: object) -> object:
+    def validate_member_ids_before_coercion(cls, value: object) -> list[int]:
+        """
+        Validate raw JSON list elements before Pydantic integer coercion.
+
+        ``list[StrictInt]`` alone still follows parsing order; this hook inspects
+        the original types (reject bool/float/str) then dedupes.
+        """
         if not isinstance(value, list):
             raise ValueError("member_ids must be a list")
-        return value
-
-    @field_validator("member_ids")
-    @classmethod
-    def normalize_member_ids(cls, values: list[object]) -> list[int]:
-        if not values:
-            raise ValueError("member_ids must not be empty")
         seen: set[int] = set()
         ordered: list[int] = []
-        for raw in values:
-            if isinstance(raw, bool):
-                raise ValueError("member_ids must be positive integers")
-            if isinstance(raw, float):
-                raise ValueError("member_ids must be positive integers")
-            if isinstance(raw, str):
+        for raw in value:
+            if type(raw) is bool:
                 raise ValueError("member_ids must be positive integers")
             if type(raw) is not int:
                 raise ValueError("member_ids must be positive integers")
@@ -82,6 +77,8 @@ class GmsMembershipEligibilityRequest(BaseModel):
                 continue
             seen.add(raw)
             ordered.append(raw)
+        if not ordered:
+            raise ValueError("member_ids must not be empty")
         if len(ordered) > 200:
             raise ValueError("member_ids must not exceed 200 unique IDs")
         return ordered

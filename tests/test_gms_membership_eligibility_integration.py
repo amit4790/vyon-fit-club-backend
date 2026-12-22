@@ -7,6 +7,7 @@ from datetime import date, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -387,18 +388,51 @@ def test_eligibility_multiple_scheduled_in_queue_order(eligibility_db: Session) 
     assert response.members[0].scheduled_successors[1].resume_after_subscription_id == first.id
 
 
-def test_eligibility_rejects_bool_member_id(integration_settings, api_client: TestClient) -> None:
-    res = _signed_post(api_client, {"gms_organization_slug": "vyon", "member_ids": [True]})
-    assert res.status_code == 401
+@pytest.mark.parametrize(
+    "member_ids",
+    [
+        [True],
+        [False],
+        [1.0],
+        [1.5],
+        ["1"],
+        [0],
+        [-1],
+        [],
+    ],
+)
+def test_membership_eligibility_request_rejects_invalid_member_ids(member_ids) -> None:
+    with pytest.raises(ValidationError):
+        GmsMembershipEligibilityRequest.model_validate(
+            {"gms_organization_slug": "vyon", "member_ids": member_ids},
+        )
 
 
-def test_eligibility_rejects_float_member_id(integration_settings, api_client: TestClient) -> None:
-    res = _signed_post(api_client, {"gms_organization_slug": "vyon", "member_ids": [1.5]})
-    assert res.status_code == 401
+def test_membership_eligibility_request_accepts_positive_integers_and_dedupes() -> None:
+    payload = GmsMembershipEligibilityRequest.model_validate(
+        {"gms_organization_slug": "vyon", "member_ids": [42, 7, 42, 3]},
+    )
+    assert payload.member_ids == [42, 7, 3]
 
 
-def test_eligibility_rejects_string_member_id(integration_settings, api_client: TestClient) -> None:
-    res = _signed_post(api_client, {"gms_organization_slug": "vyon", "member_ids": ["1"]})
+def test_membership_eligibility_request_rejects_more_than_200_unique_ids() -> None:
+    with pytest.raises(ValidationError):
+        GmsMembershipEligibilityRequest.model_validate(
+            {
+                "gms_organization_slug": "vyon",
+                "member_ids": list(range(1, 202)),
+            },
+        )
+
+
+def test_eligibility_http_rejects_coerced_types_as_unauthorized(
+    integration_settings,
+    api_client: TestClient,
+) -> None:
+    res, _, _ = _signed_post(
+        api_client,
+        {"gms_organization_slug": "vyon", "member_ids": [1.0]},
+    )
     assert res.status_code == 401
 
 
