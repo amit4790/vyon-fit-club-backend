@@ -156,7 +156,6 @@ def test_change_plan_preserves_agreed_final_on_pending_invoice(db: Session):
         duration_value=14,
         duration_unit="months",
     )
-    db.refresh(sub)
     db.refresh(invoice)
     assert float(invoice.original_price or 0) == pytest.approx(18000.0)
     assert float(invoice.final_amount_received or 0) == pytest.approx(12000.0)
@@ -227,11 +226,12 @@ def test_change_plan_refreshes_catalogue_only_when_unnegotiated_pending(db: Sess
         duration_value=12,
         duration_unit="months",
     )
-    db.refresh(sub)
+    row = db.query(MembershipSubscription).filter_by(id=sub.id).one()
+    db.refresh(row)
     invoice = db.query(Invoice).filter_by(subscription_id=sub.id).one()
     assert invoice.final_amount_received is None
-    assert float(invoice.original_price or 0) == pytest.approx(float(sub.total_amount), rel=0, abs=0.01)
-    assert float(invoice.amount) == pytest.approx(float(sub.total_amount), rel=0, abs=0.01)
+    assert float(invoice.original_price or 0) == pytest.approx(float(row.total_amount), rel=0, abs=0.01)
+    assert float(invoice.amount) == pytest.approx(float(row.total_amount), rel=0, abs=0.01)
 
 
 def _expire_subscription_for_plan_change(db: Session, sub_id: int) -> MembershipSubscription:
