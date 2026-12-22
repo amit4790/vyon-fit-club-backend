@@ -429,7 +429,7 @@ def test_eligibility_http_rejects_coerced_types_as_unauthorized(
     integration_settings,
     api_client: TestClient,
 ) -> None:
-    res, _, _ = _signed_post(
+    res = _signed_post(
         api_client,
         {"gms_organization_slug": "vyon", "member_ids": [1.0]},
     )
