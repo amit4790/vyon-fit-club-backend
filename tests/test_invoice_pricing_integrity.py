@@ -140,7 +140,11 @@ def test_change_plan_preserves_agreed_final_on_pending_invoice(db: Session):
         assignment_intent=ASSIGNMENT_INTENT_NEW,
     )
     invoice = db.query(Invoice).filter_by(subscription_id=sub.id).one()
+    invoice.original_price = 18000.0
     invoice.final_amount_received = 12000.0
+    invoice.discount_amount = 6000.0
+    invoice.discount_percentage = 33.33
+    invoice.gst_amount = 571.43
     invoice.amount = 12000.0
     invoice.outstanding_balance = 12000.0
     db.commit()
@@ -153,9 +157,52 @@ def test_change_plan_preserves_agreed_final_on_pending_invoice(db: Session):
     )
     db.refresh(sub)
     db.refresh(invoice)
-    assert float(invoice.original_price or 0) == pytest.approx(float(sub.total_amount), rel=0, abs=0.01)
+    assert float(invoice.original_price or 0) == pytest.approx(18000.0)
     assert float(invoice.final_amount_received or 0) == pytest.approx(12000.0)
+    assert float(invoice.discount_amount or 0) == pytest.approx(6000.0)
+    assert float(invoice.discount_percentage or 0) == pytest.approx(33.33, abs=0.01)
+    assert float(invoice.gst_amount or 0) == pytest.approx(571.43, abs=0.01)
     assert invoice.status == "pending"
+
+
+def test_change_plan_preserves_agreed_snapshot_when_catalogue_price_changes(db: Session):
+    plan_a = _seed_catalogue_plan(db, total_price=18000.0)
+    plan_b = _seed_catalogue_plan(db, total_price=21000.0)
+    member = _seed_member(db, "9300000008")
+    sub, _ = SubscriptionService(db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan_a.id,
+        start_date=date.today() - timedelta(days=400),
+        assignment_intent=ASSIGNMENT_INTENT_NEW,
+    )
+    row = db.query(MembershipSubscription).filter_by(id=sub.id).one()
+    row.status = "expired"
+    row.end_date = date.today() - timedelta(days=1)
+    db.commit()
+
+    invoice = db.query(Invoice).filter_by(subscription_id=sub.id).one()
+    invoice.original_price = 18000.0
+    invoice.final_amount_received = 12000.0
+    invoice.discount_amount = 6000.0
+    invoice.discount_percentage = 33.33
+    invoice.gst_amount = 571.43
+    invoice.amount = 12000.0
+    invoice.outstanding_balance = 12000.0
+    db.commit()
+
+    SubscriptionService(db).change_subscription_plan(
+        subscription_id=sub.id,
+        plan_id=plan_b.id,
+        duration_value=12,
+        duration_unit="months",
+    )
+    db.refresh(invoice)
+    assert float(invoice.original_price or 0) == pytest.approx(18000.0)
+    assert float(invoice.final_amount_received or 0) == pytest.approx(12000.0)
+    assert float(invoice.discount_amount or 0) == pytest.approx(6000.0)
+    assert float(invoice.discount_percentage or 0) == pytest.approx(33.33, abs=0.01)
+    assert float(invoice.gst_amount or 0) == pytest.approx(571.43, abs=0.01)
+    assert float(invoice.outstanding_balance or 0) == pytest.approx(12000.0)
 
 
 def test_change_plan_refreshes_catalogue_only_when_unnegotiated_pending(db: Session):

@@ -100,9 +100,9 @@ class SubscriptionService:
         row: MembershipSubscription,
     ) -> None:
         """
-        Refresh list-price fields on an unpaid invoice when subscription catalogue pricing changes.
+        Refresh list-price placeholders on an unpaid, unnegotiated invoice when catalogue pricing changes.
 
-        Never overwrites negotiated financial snapshots (partial/full payment or agreed final).
+        Leaves paid invoices, partial collections, and pre-agreed financial snapshots untouched.
         """
         if invoice.status == "paid":
             return
@@ -111,25 +111,12 @@ class SubscriptionService:
         if total_paid > Decimal("0.00"):
             return
 
-        agreed_final: Decimal | None = None
         if invoice.final_amount_received is not None:
             agreed_final = self._to_money(invoice.final_amount_received)
+            if agreed_final > Decimal("0.00"):
+                return
 
         invoice.original_price = float(catalogue_total)
-        if agreed_final is not None and agreed_final > Decimal("0.00"):
-            invoice.final_amount_received = float(agreed_final)
-            invoice.amount = float(agreed_final)
-            outstanding = self._to_money(max(agreed_final - total_paid, Decimal("0.00")))
-            invoice.outstanding_balance = float(outstanding)
-            if outstanding <= Decimal("0.00"):
-                invoice.status = "paid"
-                row.payment_status = "paid"
-            else:
-                invoice.status = "pending"
-                row.payment_status = "pending"
-                invoice.paid_at = None
-            return
-
         invoice.amount = float(catalogue_total)
         invoice.final_amount_received = None
         invoice.discount_amount = None
