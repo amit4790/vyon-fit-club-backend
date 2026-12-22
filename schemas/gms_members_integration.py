@@ -53,15 +53,30 @@ class GmsMembershipEligibilityRequest(BaseModel):
     gms_organization_slug: str = Field(..., min_length=1, max_length=64)
     member_ids: list[int] = Field(..., min_length=1, max_length=200)
 
+    @field_validator("member_ids", mode="before")
+    @classmethod
+    def require_member_ids_list(cls, value: object) -> object:
+        if not isinstance(value, list):
+            raise ValueError("member_ids must be a list")
+        return value
+
     @field_validator("member_ids")
     @classmethod
-    def normalize_member_ids(cls, values: list[int]) -> list[int]:
+    def normalize_member_ids(cls, values: list[object]) -> list[int]:
         if not values:
             raise ValueError("member_ids must not be empty")
         seen: set[int] = set()
         ordered: list[int] = []
         for raw in values:
-            if not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0:
+            if isinstance(raw, bool):
+                raise ValueError("member_ids must be positive integers")
+            if isinstance(raw, float):
+                raise ValueError("member_ids must be positive integers")
+            if isinstance(raw, str):
+                raise ValueError("member_ids must be positive integers")
+            if type(raw) is not int:
+                raise ValueError("member_ids must be positive integers")
+            if raw <= 0:
                 raise ValueError("member_ids must be positive integers")
             if raw in seen:
                 continue

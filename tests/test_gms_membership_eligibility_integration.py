@@ -23,7 +23,7 @@ from core.gms_broadcast_sso_hmac import (
     sign_canonical_request,
 )
 from core.gms_members_integration_hmac import GMS_MEMBERS_MEMBERSHIP_ELIGIBILITY_PATH
-from core.membership_lifecycle import STATUS_CANCELLED, STATUS_SCHEDULED
+from core.membership_lifecycle import STATUS_CANCELLED, STATUS_PAUSED, STATUS_SCHEDULED
 from database import Base, get_db
 from models import Member, MembershipPlan, MembershipSubscription
 from models.gms_integration_request_nonce import GmsIntegrationRequestNonce
@@ -292,6 +292,114 @@ def test_eligibility_ignores_cancelled_successor_and_cross_member_link(eligibili
     by_id = {item.member_id: item for item in response.members}
     assert by_id[member_a.id].scheduled_successors == []
     assert by_id[member_b.id].scheduled_successors == []
+
+
+def test_eligibility_scheduled_behind_paused_queue(eligibility_db: Session) -> None:
+    today = date.today()
+    plan = _plan(eligibility_db)
+    member = _member(eligibility_db, "94111110007")
+    active = _subscription(
+        eligibility_db,
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=5),
+        end=today + timedelta(days=10),
+        status="active",
+        payment_status="paid",
+    )
+    paused = _subscription(
+        eligibility_db,
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today + timedelta(days=11),
+        end=today + timedelta(days=40),
+        status=STATUS_PAUSED,
+        resume_after=active.id,
+    )
+    scheduled = _subscription(
+        eligibility_db,
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today + timedelta(days=41),
+        end=today + timedelta(days=70),
+        status=STATUS_SCHEDULED,
+        payment_status="pending",
+        resume_after=paused.id,
+    )
+    eligibility_db.commit()
+
+    response = membership_eligibility_for_gms(
+        eligibility_db,
+        payload=GmsMembershipEligibilityRequest(
+            gms_organization_slug="vyon",
+            member_ids=[member.id],
+        ),
+        expected_organization_slug="vyon",
+    )
+    successors = response.members[0].scheduled_successors
+    assert len(successors) == 1
+    assert successors[0].subscription_id == scheduled.id
+    assert successors[0].resume_after_subscription_id == paused.id
+
+
+def test_eligibility_multiple_scheduled_in_queue_order(eligibility_db: Session) -> None:
+    today = date.today()
+    plan = _plan(eligibility_db)
+    member = _member(eligibility_db, "94111110008")
+    active = _subscription(
+        eligibility_db,
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today - timedelta(days=3),
+        end=today + timedelta(days=7),
+        status="active",
+    )
+    first = _subscription(
+        eligibility_db,
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today + timedelta(days=8),
+        end=today + timedelta(days=37),
+        status=STATUS_SCHEDULED,
+        resume_after=active.id,
+    )
+    second = _subscription(
+        eligibility_db,
+        member_id=member.id,
+        plan_id=plan.id,
+        start=today + timedelta(days=38),
+        end=today + timedelta(days=67),
+        status=STATUS_SCHEDULED,
+        resume_after=first.id,
+    )
+    eligibility_db.commit()
+
+    response = membership_eligibility_for_gms(
+        eligibility_db,
+        payload=GmsMembershipEligibilityRequest(
+            gms_organization_slug="vyon",
+            member_ids=[member.id],
+        ),
+        expected_organization_slug="vyon",
+    )
+    ids = [row.subscription_id for row in response.members[0].scheduled_successors]
+    assert ids == [first.id, second.id]
+    assert response.members[0].scheduled_successors[1].resume_after_subscription_id == first.id
+
+
+def test_eligibility_rejects_bool_member_id(integration_settings, api_client: TestClient) -> None:
+    res = _signed_post(api_client, {"gms_organization_slug": "vyon", "member_ids": [True]})
+    assert res.status_code == 401
+
+
+def test_eligibility_rejects_float_member_id(integration_settings, api_client: TestClient) -> None:
+    res = _signed_post(api_client, {"gms_organization_slug": "vyon", "member_ids": [1.5]})
+    assert res.status_code == 401
+
+
+def test_eligibility_rejects_string_member_id(integration_settings, api_client: TestClient) -> None:
+    res = _signed_post(api_client, {"gms_organization_slug": "vyon", "member_ids": ["1"]})
+    assert res.status_code == 401
 
 
 def test_eligibility_duplicate_ids_deduped(eligibility_db: Session) -> None:

@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from collections import defaultdict
+from datetime import UTC, date, datetime, timedelta
 from math import ceil
+from typing import Literal
 
 from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from core.gms_integration_time import gms_integration_business_today
+from core.membership_lifecycle import STATUS_PAUSED, STATUS_SCHEDULED, TERMINAL_STATUSES, is_effective_active
 from models.gms_integration_request_nonce import GmsIntegrationRequestNonce
-from collections import defaultdict
-from datetime import date
-from typing import Literal
-
-from core.membership_lifecycle import STATUS_SCHEDULED, is_effective_active
 from models.member import Member
 from repositories.member_repository import MemberRepository
 from repositories.subscription_repository import SubscriptionRepository
+from services.membership_lifecycle_service import _paused_queue_sort_key, _scheduled_queue_sort_key
 from schemas.gms_members_integration import (
     GmsIntegrationMemberItem,
     GmsIntegrationPaymentStatus,
@@ -184,6 +184,72 @@ def _scheduled_successor_snapshot(subscription) -> GmsMembershipEligibilitySched
     )
 
 
+def _children_by_predecessor(
+    subscriptions: list,
+    *,
+    member_id: int,
+) -> dict[int, list]:
+    by_id = {int(row.id): row for row in subscriptions}
+    children: dict[int, list] = defaultdict(list)
+    for row in subscriptions:
+        if int(row.member_id) != member_id:
+            continue
+        predecessor_id = row.resume_after_subscription_id
+        if predecessor_id is None:
+            continue
+        if int(predecessor_id) not in by_id:
+            continue
+        if by_id[int(predecessor_id)].member_id != row.member_id:
+            continue
+        if row.status in TERMINAL_STATUSES:
+            continue
+        children[int(predecessor_id)].append(row)
+    return children
+
+
+def _collect_scheduled_successors_from_queue(
+    subscriptions: list,
+    *,
+    member_id: int,
+    effective_active_id: int,
+) -> list:
+    """
+    Walk resume_after queue from the effective active anchor.
+
+    Traverses through paused intermediates (lifecycle queue ordering) and collects
+    scheduled renewals with their actual predecessor IDs. Uses in-memory edges only.
+    """
+    children_map = _children_by_predecessor(subscriptions, member_id=member_id)
+    scheduled_out: list = []
+    seen_scheduled: set[int] = set()
+
+    def walk(predecessor_id: int, in_progress: set[int]) -> None:
+        if predecessor_id in in_progress:
+            return
+        in_progress.add(predecessor_id)
+        candidates = children_map.get(predecessor_id, [])
+        paused = sorted(
+            [row for row in candidates if row.status == STATUS_PAUSED],
+            key=_paused_queue_sort_key,
+        )
+        scheduled = sorted(
+            [row for row in candidates if row.status == STATUS_SCHEDULED],
+            key=_scheduled_queue_sort_key,
+        )
+        for row in paused:
+            walk(int(row.id), in_progress)
+        for row in scheduled:
+            sub_id = int(row.id)
+            if sub_id not in seen_scheduled:
+                seen_scheduled.add(sub_id)
+                scheduled_out.append(row)
+            walk(sub_id, in_progress)
+        in_progress.remove(predecessor_id)
+
+    walk(int(effective_active_id), set())
+    return scheduled_out
+
+
 def membership_eligibility_for_gms(
     db: Session,
     *,
@@ -212,23 +278,11 @@ def membership_eligibility_for_gms(
     for row in all_subscriptions:
         subscriptions_by_member[int(row.member_id)].append(row)
 
-    today = date.today()
+    today = gms_integration_business_today()
     effective_by_member: dict[int, object | None] = {
         member_id: _effective_active_subscription(subscriptions_by_member.get(member_id, []), today=today)
         for member_id in member_ids_found
     }
-
-    predecessor_ids = [
-        int(row.id) for row in effective_by_member.values() if row is not None
-    ]
-    scheduled_rows = subscription_repo.list_scheduled_successors_for_predecessor_ids(predecessor_ids)
-    scheduled_by_predecessor: dict[int, list] = defaultdict(list)
-    for row in scheduled_rows:
-        if row.resume_after_subscription_id is None:
-            continue
-        if row.status != STATUS_SCHEDULED:
-            continue
-        scheduled_by_predecessor[int(row.resume_after_subscription_id)].append(row)
 
     members_out: list[GmsMembershipEligibilityMember] = []
     for member in members:
@@ -238,9 +292,12 @@ def membership_eligibility_for_gms(
         )
         successors: list[GmsMembershipEligibilityScheduledSuccessor] = []
         if current_row is not None:
-            for sched in scheduled_by_predecessor.get(int(current_row.id), []):
-                if int(sched.member_id) != int(member.id):
-                    continue
+            member_subs = subscriptions_by_member.get(member.id, [])
+            for sched in _collect_scheduled_successors_from_queue(
+                member_subs,
+                member_id=int(member.id),
+                effective_active_id=int(current_row.id),
+            ):
                 successors.append(_scheduled_successor_snapshot(sched))
 
         members_out.append(
