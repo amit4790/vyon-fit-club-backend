@@ -122,7 +122,12 @@ def _plan(db: Session) -> MembershipPlan:
 
 
 def _member(db: Session, mobile: str, *, status: str = "active") -> Member:
-    member = Member(full_name="Test Member", mobile_number=mobile, status=status)
+    member = Member(
+        full_name="Test Member",
+        mobile_number=mobile,
+        joined_at=date.today(),
+        status=status,
+    )
     db.add(member)
     db.flush()
     return member
