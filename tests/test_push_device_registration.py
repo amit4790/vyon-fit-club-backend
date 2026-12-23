@@ -117,3 +117,70 @@ class TestRegistrationEvidence:
             )
             is True
         )
+
+
+class TestExactPinTokenMatching:
+    """PIN=42 must not match commands for PIN=420 (prefix collision)."""
+
+    def test_registration_pin_prefix_collision(self, db: Session):
+        db.add(
+            DeviceCommand(
+                command_id="10",
+                device_serial="DEV1",
+                command="C:10:DATA USER PIN=420\tName=x\tPri=0\tGroup=1",
+                status=CommandStatus.COMPLETED,
+                completed_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+        assert is_member_registered_on_device(db, member_pin=42, device_serial="DEV1") is False
+        assert is_member_registered_on_device(db, member_pin=420, device_serial="DEV1") is True
+
+    def test_pending_user_pin_prefix_collision(self, db: Session):
+        db.add(
+            DeviceCommand(
+                command_id="11",
+                device_serial="DEV1",
+                command="C:11:DATA USER PIN=420\tName=x\tPri=0\tGroup=1",
+                status=CommandStatus.PENDING,
+            )
+        )
+        db.commit()
+        assert has_pending_user_registration_on_device(db, member_pin=42, device_serial="DEV1") is False
+        assert has_pending_user_registration_on_device(db, member_pin=420, device_serial="DEV1") is True
+
+    def test_in_flight_grp_pin_prefix_collision(self, db: Session):
+        db.add(
+            DeviceCommand(
+                command_id="12",
+                device_serial="DEV1",
+                command="C:12:DATA UPDATE USERINFO PIN=420\tName=x\tPri=0\tGrp=2",
+                status=CommandStatus.EXECUTING,
+            )
+        )
+        db.commit()
+        assert (
+            has_equivalent_grp_command_in_flight(
+                db, member_pin=42, device_serial="DEV1", access_grp=2
+            )
+            is False
+        )
+        assert (
+            has_equivalent_grp_command_in_flight(
+                db, member_pin=420, device_serial="DEV1", access_grp=2
+            )
+            is True
+        )
+
+    def test_short_pin_not_matched_by_longer_pin_command(self, db: Session):
+        db.add(
+            DeviceCommand(
+                command_id="13",
+                device_serial="DEV1",
+                command="C:13:DATA USER PIN=42\tName=x\tPri=0\tGroup=1",
+                status=CommandStatus.COMPLETED,
+                completed_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+        assert is_member_registered_on_device(db, member_pin=420, device_serial="DEV1") is False
