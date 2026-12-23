@@ -126,6 +126,7 @@ def _finalize_staged_intent(
     subscription_id: int,
     now: datetime | None,
 ) -> InvoiceWhatsappDeliveryIntent:
+    session.refresh(intent, attribute_names=["created_at"])
     authoritative_subscription_id = subscription_id
     stage_invoice_whatsapp_intent_outbox_event(
         session,
