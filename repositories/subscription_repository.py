@@ -254,13 +254,9 @@ class SubscriptionRepository:
         )
         return self.db.execute(statement).scalar_one_or_none() is not None
 
-    def list_member_ids_needing_device_disable(self, today: date) -> set[int]:
-        """
-        Members without a valid plan whose device access is not yet marked inactive.
-
-        Used by nightly cron to avoid re-queueing Grp=2 for everyone every night.
-        """
-        has_active = (
+    def _member_has_active_membership_exists(self, today: date):
+        """Correlated EXISTS: member has effective active subscription on ``today``."""
+        return (
             select(MembershipSubscription.id)
             .where(
                 MembershipSubscription.member_id == Member.id,
@@ -272,6 +268,14 @@ class SubscriptionRepository:
             .correlate(Member)
             .exists()
         )
+
+    def list_member_ids_needing_device_disable(self, today: date) -> set[int]:
+        """
+        Members without a valid plan whose device access is not yet marked inactive.
+
+        Used by nightly cron to avoid re-queueing Grp=2 for everyone every night.
+        """
+        has_active = self._member_has_active_membership_exists(today)
         statement = select(Member.id).where(
             Member.deleted_at.is_(None),
             Member.status == "active",
@@ -279,3 +283,24 @@ class SubscriptionRepository:
             or_(Member.device_access_enabled.is_(None), Member.device_access_enabled.is_(True)),
         )
         return set(self.db.execute(statement).scalars().all())
+
+    def list_member_ids_needing_device_enable(self, today: date) -> set[int]:
+        """
+        Members with effective active membership whose device access is not marked enabled.
+
+        Repairs one-sided nightly disable reconciliation when access was wrongly revoked.
+        """
+        has_active = self._member_has_active_membership_exists(today)
+        statement = select(Member.id).where(
+            Member.deleted_at.is_(None),
+            Member.status == "active",
+            has_active,
+            or_(Member.device_access_enabled.is_(None), Member.device_access_enabled.is_(False)),
+        )
+        return set(self.db.execute(statement).scalars().all())
+
+    def list_member_ids_for_device_access_reconciliation(self, today: date) -> set[int]:
+        """Union of members whose stored device-access flag may disagree with entitlement."""
+        return self.list_member_ids_needing_device_disable(today) | self.list_member_ids_needing_device_enable(
+            today
+        )

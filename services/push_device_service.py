@@ -505,12 +505,11 @@ class PushDeviceService:
 
     def _member_access_active_on_device(self, member_id: int) -> bool:
         """True when member has active non-expired membership (Grp=1); else Grp=2 deny schedule."""
-        from datetime import date
-
+        from core.membership_business_date import membership_business_today
         from repositories.subscription_repository import SubscriptionRepository
 
         return SubscriptionRepository(self.db).member_has_active_membership(
-            member_id, date.today()
+            member_id, membership_business_today()
         )
 
     def queue_command(
