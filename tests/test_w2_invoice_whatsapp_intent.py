@@ -14,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 from core.config import settings
 from core.membership_lifecycle import ASSIGNMENT_INTENT_NEW, ASSIGNMENT_INTENT_RENEW
 from database import Base
-from models import Invoice, InvoiceWhatsappDeliveryIntent, Member, MembershipPlan, MembershipSubscription
+from models import Invoice, InvoiceWhatsappDeliveryIntent, Member, MembershipPlan, MembershipSubscription, User
 from routes.admin import capture_subscription_payment
 from schemas.invoice import CapturePaymentRequest
 from services.invoice_service import InvoiceService
@@ -33,6 +33,7 @@ from services.subscription_service import SubscriptionService
 _ORG_UUID = "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee"
 
 _PAYMENT_TABLES = [
+    User.__table__,
     Member.__table__,
     MembershipPlan.__table__,
     MembershipSubscription.__table__,
