@@ -15,6 +15,7 @@ from sqlalchemy.pool import StaticPool
 from core.config import settings
 from database import Base
 from models import Invoice, InvoiceWhatsappDeliveryIntent, Member, MembershipPlan, MembershipSubscription
+import services.invoice_whatsapp_intent_service as intent_service
 from services.invoice_whatsapp_intent_service import (
     INTENT_STATE_PENDING,
     UQ_INVOICE_WHATSAPP_INTENTS_IDEMPOTENCY,
@@ -171,6 +172,98 @@ def test_idempotency_unique_violation_recovery_returns_existing(recovery_db: Ses
 def test_unrelated_unique_violation_not_recoverable(recovery_db: Session) -> None:
     err = IntegrityError("x", {}, Exception("UNIQUE constraint failed: members.mobile_number"))
     assert not _integrity_error_is_recoverable_intent_duplicate(err)
+
+
+def test_both_lookups_return_same_record(recovery_db: Session) -> None:
+    _invoice_row(recovery_db, invoice_id=13)
+    key = invoice_whatsapp_idempotency_key(13)
+    existing = InvoiceWhatsappDeliveryIntent(
+        organization_id=UUID(_ORG),
+        invoice_id=13,
+        member_id=1,
+        idempotency_key=key,
+        state=INTENT_STATE_PENDING,
+        dispatch_date_ist=date.today(),
+    )
+    recovery_db.add(existing)
+    recovery_db.commit()
+    recovered = _recover_intent_after_duplicate(recovery_db, invoice_id=13, idempotency_key=key)
+    assert recovered.id == existing.id
+
+
+def test_both_lookups_return_different_records_raises_mismatch(
+    recovery_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = invoice_whatsapp_idempotency_key(14)
+    row_invoice = InvoiceWhatsappDeliveryIntent(
+        id=1001,
+        organization_id=UUID(_ORG),
+        invoice_id=14,
+        member_id=1,
+        idempotency_key=key,
+        state=INTENT_STATE_PENDING,
+        dispatch_date_ist=date.today(),
+    )
+    row_key = InvoiceWhatsappDeliveryIntent(
+        id=1002,
+        organization_id=UUID(_ORG),
+        invoice_id=14,
+        member_id=1,
+        idempotency_key=key,
+        state=INTENT_STATE_PENDING,
+        dispatch_date_ist=date.today(),
+    )
+    monkeypatch.setattr(intent_service, "_existing_intent_for_invoice", lambda _s, _i: row_invoice)
+    monkeypatch.setattr(
+        intent_service,
+        "_existing_intent_for_idempotency_key",
+        lambda _s, _k: row_key,
+    )
+    with pytest.raises(InvoiceWhatsappIntentError, match="association_mismatch"):
+        _recover_intent_after_duplicate(recovery_db, invoice_id=14, idempotency_key=key)
+
+
+def test_only_invoice_lookup_returns_matching_record(
+    recovery_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = invoice_whatsapp_idempotency_key(15)
+    row = InvoiceWhatsappDeliveryIntent(
+        id=2001,
+        organization_id=UUID(_ORG),
+        invoice_id=15,
+        member_id=1,
+        idempotency_key=key,
+        state="sent",
+        dispatch_date_ist=date.today(),
+        retry_count=1,
+    )
+    monkeypatch.setattr(intent_service, "_existing_intent_for_invoice", lambda _s, _i: row)
+    monkeypatch.setattr(intent_service, "_existing_intent_for_idempotency_key", lambda _s, _k: None)
+    recovered = _recover_intent_after_duplicate(recovery_db, invoice_id=15, idempotency_key=key)
+    assert recovered.id == 2001
+    assert recovered.retry_count == 1
+
+
+def test_only_idempotency_lookup_returns_matching_record(
+    recovery_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = invoice_whatsapp_idempotency_key(16)
+    row = InvoiceWhatsappDeliveryIntent(
+        id=3001,
+        organization_id=UUID(_ORG),
+        invoice_id=16,
+        member_id=1,
+        idempotency_key=key,
+        state=INTENT_STATE_PENDING,
+        dispatch_date_ist=date.today(),
+    )
+    monkeypatch.setattr(intent_service, "_existing_intent_for_invoice", lambda _s, _i: None)
+    monkeypatch.setattr(intent_service, "_existing_intent_for_idempotency_key", lambda _s, _k: row)
+    recovered = _recover_intent_after_duplicate(recovery_db, invoice_id=16, idempotency_key=key)
+    assert recovered.id == 3001
 
 
 def test_association_mismatch_after_recognised_violation_fails(recovery_db: Session) -> None:

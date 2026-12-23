@@ -8,12 +8,13 @@ Not run in agent/CI by default; never uses ``DATABASE_URL`` as fallback.
 from __future__ import annotations
 
 import threading
+import uuid
 from datetime import date
 from uuid import UUID
 
 import pytest
 from sqlalchemy import create_engine, func, inspect, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from core.config import settings
 from models import Invoice, InvoiceWhatsappDeliveryIntent, Member, MembershipPlan, MembershipSubscription
@@ -38,6 +39,44 @@ def postgres_engine():
     engine.dispose()
 
 
+def _cleanup_test_artifacts(
+    factory: sessionmaker,
+    *,
+    invoice_id: int,
+    subscription_id: int,
+    member_id: int,
+    plan_id: int,
+) -> None:
+    """Remove only rows created by this test (scoped IDs). Raises on cleanup failure."""
+    cleanup: Session = factory()
+    try:
+        intents = cleanup.execute(
+            select(InvoiceWhatsappDeliveryIntent).where(
+                InvoiceWhatsappDeliveryIntent.invoice_id == invoice_id
+            )
+        ).scalars().all()
+        for intent in intents:
+            cleanup.delete(intent)
+        inv = cleanup.get(Invoice, invoice_id)
+        if inv is not None:
+            cleanup.delete(inv)
+        sub_row = cleanup.get(MembershipSubscription, subscription_id)
+        if sub_row is not None:
+            cleanup.delete(sub_row)
+        mem = cleanup.get(Member, member_id)
+        if mem is not None:
+            cleanup.delete(mem)
+        plan = cleanup.get(MembershipPlan, plan_id)
+        if plan is not None:
+            cleanup.delete(plan)
+        cleanup.commit()
+    except Exception:
+        cleanup.rollback()
+        raise
+    finally:
+        cleanup.close()
+
+
 def test_concurrent_duplicate_staging_postgres_two_sessions(
     postgres_engine,
     monkeypatch: pytest.MonkeyPatch,
@@ -45,10 +84,19 @@ def test_concurrent_duplicate_staging_postgres_two_sessions(
     """Two DB connections race to stage the same invoice; expect one row and two successful returns."""
     monkeypatch.setattr(settings, "gms_vyon_organization_id", _ORG)
 
-    setup = sessionmaker(bind=postgres_engine)()
+    mobile_suffix = uuid.uuid4().hex[:8]
+    mobile_number = f"93{mobile_suffix}"[:10].ljust(10, "0")
+
+    invoice_id = 0
+    member_id = 0
+    sub_id = 0
+    plan_id = 0
+    factory = sessionmaker(bind=postgres_engine, expire_on_commit=False)
+
+    setup = factory()
     try:
         plan = MembershipPlan(
-            name="PG",
+            name=f"PG-{mobile_suffix}",
             family_name="F",
             duration_months=1,
             duration_label="1m",
@@ -61,12 +109,14 @@ def test_concurrent_duplicate_staging_postgres_two_sessions(
         )
         member = Member(
             full_name="PG Concurrent Intent",
-            mobile_number="9393939394",
+            mobile_number=mobile_number,
             joined_at=date.today(),
             status="active",
         )
         setup.add_all([plan, member])
         setup.flush()
+        plan_id = plan.id
+        member_id = member.id
         sub = MembershipSubscription(
             member_id=member.id,
             plan_id=plan.id,
@@ -79,6 +129,7 @@ def test_concurrent_duplicate_staging_postgres_two_sessions(
         )
         setup.add(sub)
         setup.flush()
+        sub_id = sub.id
         invoice = Invoice(
             member_id=member.id,
             subscription_id=sub.id,
@@ -88,12 +139,9 @@ def test_concurrent_duplicate_staging_postgres_two_sessions(
         setup.add(invoice)
         setup.commit()
         invoice_id = invoice.id
-        member_id = member.id
-        sub_id = sub.id
     finally:
         setup.close()
 
-    factory = sessionmaker(bind=postgres_engine, expire_on_commit=False)
     barrier = threading.Barrier(2)
     results: list[int] = []
     errors: list[Exception] = []
@@ -118,48 +166,41 @@ def test_concurrent_duplicate_staging_postgres_two_sessions(
         finally:
             session.close()
 
-    t1 = threading.Thread(target=worker)
-    t2 = threading.Thread(target=worker)
-    t1.start()
-    t2.start()
-    t1.join(timeout=60)
-    t2.join(timeout=60)
-
-    verify = factory()
+    t1 = threading.Thread(target=worker, name="intent-worker-1")
+    t2 = threading.Thread(target=worker, name="intent-worker-2")
     try:
-        count = verify.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one()
-        assert count == 1
-        assert len(errors) == 0
+        t1.start()
+        t2.start()
+        t1.join(timeout=60)
+        t2.join(timeout=60)
+        if t1.is_alive() or t2.is_alive():
+            pytest.fail("worker thread(s) did not finish within 60s")
+
+        assert len(errors) == 0, f"worker errors: {errors!r}"
         assert len(results) == 2
         assert results[0] == results[1]
-        row = verify.execute(
-            select(InvoiceWhatsappDeliveryIntent).where(
-                InvoiceWhatsappDeliveryIntent.invoice_id == invoice_id
-            )
-        ).scalar_one()
-        assert row.organization_id == UUID(_ORG)
-    finally:
-        verify.close()
-        cleanup = factory()
+
+        verify = factory()
         try:
-            intents = cleanup.execute(
+            count_for_invoice = verify.execute(
+                select(func.count())
+                .select_from(InvoiceWhatsappDeliveryIntent)
+                .where(InvoiceWhatsappDeliveryIntent.invoice_id == invoice_id)
+            ).scalar_one()
+            assert count_for_invoice == 1
+            row = verify.execute(
                 select(InvoiceWhatsappDeliveryIntent).where(
                     InvoiceWhatsappDeliveryIntent.invoice_id == invoice_id
                 )
-            ).scalars().all()
-            for intent in intents:
-                cleanup.delete(intent)
-            inv = cleanup.get(Invoice, invoice_id)
-            if inv is not None:
-                cleanup.delete(inv)
-            sub_row = cleanup.get(MembershipSubscription, sub_id)
-            if sub_row is not None:
-                cleanup.delete(sub_row)
-            mem = cleanup.get(Member, member_id)
-            if mem is not None:
-                cleanup.delete(mem)
-            cleanup.commit()
-        except Exception:
-            cleanup.rollback()
+            ).scalar_one()
+            assert row.organization_id == UUID(_ORG)
         finally:
-            cleanup.close()
+            verify.close()
+    finally:
+        _cleanup_test_artifacts(
+            factory,
+            invoice_id=invoice_id,
+            subscription_id=sub_id,
+            member_id=member_id,
+            plan_id=plan_id,
+        )

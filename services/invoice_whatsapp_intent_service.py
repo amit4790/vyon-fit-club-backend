@@ -72,9 +72,18 @@ def _recover_intent_after_duplicate(
 ) -> InvoiceWhatsappDeliveryIntent:
     by_invoice = _existing_intent_for_invoice(session, invoice_id)
     by_key = _existing_intent_for_idempotency_key(session, idempotency_key)
-    candidate = by_invoice or by_key
-    if candidate is None:
+
+    if by_invoice is not None and by_key is not None:
+        if by_invoice.id != by_key.id:
+            raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
+        candidate = by_invoice
+    elif by_invoice is not None:
+        candidate = by_invoice
+    elif by_key is not None:
+        candidate = by_key
+    else:
         raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_persist_failed")
+
     if candidate.invoice_id != invoice_id or candidate.idempotency_key != idempotency_key:
         raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
     return candidate
