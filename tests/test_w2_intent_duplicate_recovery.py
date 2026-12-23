@@ -7,9 +7,9 @@ from datetime import date
 from uuid import UUID
 
 import pytest
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
 from core.config import settings
@@ -103,6 +103,64 @@ def _flush_raises(db: Session, message: str):
         yield
     finally:
         db.flush = original  # type: ignore[method-assign]
+
+
+def _seed_committed_intent(
+    db: Session,
+    *,
+    invoice_id: int,
+    state: str = "processing",
+    retry_count: int = 3,
+    idempotency_key: str | None = None,
+) -> InvoiceWhatsappDeliveryIntent:
+    _invoice_row(db, invoice_id=invoice_id)
+    key = idempotency_key or invoice_whatsapp_idempotency_key(invoice_id)
+    existing = InvoiceWhatsappDeliveryIntent(
+        organization_id=UUID(_ORG),
+        invoice_id=invoice_id,
+        member_id=1,
+        idempotency_key=key,
+        state=state,
+        dispatch_date_ist=date.today(),
+        membership_message_class="welcome",
+        retry_count=retry_count,
+    )
+    db.add(existing)
+    db.commit()
+    db.refresh(existing)
+    return existing
+
+
+def _simulate_concurrent_insert_race(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    duplicate_constraint_token: str,
+) -> None:
+    """Pre-select misses committed row; insert flush raises recognised duplicate violation."""
+    real_lookup = intent_service._existing_intent_for_invoice
+    lookup_calls = {"n": 0}
+
+    def _miss_preselect_only(session: Session, invoice_id: int) -> InvoiceWhatsappDeliveryIntent | None:
+        lookup_calls["n"] += 1
+        if lookup_calls["n"] == 1:
+            return None
+        return real_lookup(session, invoice_id)
+
+    monkeypatch.setattr(intent_service, "_existing_intent_for_invoice", _miss_preselect_only)
+
+    real_flush = db.flush
+
+    def _flush_duplicate_on_intent_insert(*args, **kwargs):
+        if any(isinstance(obj, InvoiceWhatsappDeliveryIntent) for obj in db.new):
+            raise IntegrityError("INSERT", {}, Exception(duplicate_constraint_token))
+        return real_flush(*args, **kwargs)
+
+    db.flush = _flush_duplicate_on_intent_insert  # type: ignore[method-assign]
+
+
+def _intent_count(db: Session) -> int:
+    return db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one()
 
 
 def test_recoverable_constraint_detection() -> None:
@@ -322,3 +380,102 @@ def test_recognised_violation_without_matching_row_fails(recovery_db: Session) -
     key = invoice_whatsapp_idempotency_key(32)
     with pytest.raises(InvoiceWhatsappIntentError, match="persist_failed"):
         _recover_intent_after_duplicate(recovery_db, invoice_id=32, idempotency_key=key)
+
+
+def test_stage_recovers_after_invoice_unique_violation_on_insert(
+    recovery_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Insert path: flush hits uq_invoice_whatsapp_intents_invoice → stage returns committed row."""
+    invoice_id = 40
+    existing = _seed_committed_intent(
+        recovery_db,
+        invoice_id=invoice_id,
+        state="processing",
+        retry_count=7,
+    )
+    key = invoice_whatsapp_idempotency_key(invoice_id)
+    _simulate_concurrent_insert_race(
+        recovery_db,
+        monkeypatch,
+        duplicate_constraint_token=UQ_INVOICE_WHATSAPP_INTENTS_INVOICE,
+    )
+
+    result = stage_invoice_whatsapp_delivery_intent(
+        recovery_db,
+        invoice_id=invoice_id,
+        member_id=1,
+        subscription_id=1,
+        send_invoice_on_whatsapp=True,
+    )
+
+    assert result is not None
+    assert result.id == existing.id
+    assert result.invoice_id == invoice_id
+    assert result.idempotency_key == key
+    assert result.state == "processing"
+    assert result.retry_count == 7
+    assert _intent_count(recovery_db) == 1
+
+
+def test_stage_recovers_after_idempotency_unique_violation_on_insert(
+    recovery_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Insert path: flush hits uq_invoice_whatsapp_intents_idempotency → stage returns committed row."""
+    invoice_id = 41
+    existing = _seed_committed_intent(
+        recovery_db,
+        invoice_id=invoice_id,
+        state="sent",
+        retry_count=4,
+    )
+    key = invoice_whatsapp_idempotency_key(invoice_id)
+    _simulate_concurrent_insert_race(
+        recovery_db,
+        monkeypatch,
+        duplicate_constraint_token=UQ_INVOICE_WHATSAPP_INTENTS_IDEMPOTENCY,
+    )
+
+    result = stage_invoice_whatsapp_delivery_intent(
+        recovery_db,
+        invoice_id=invoice_id,
+        member_id=1,
+        subscription_id=1,
+        send_invoice_on_whatsapp=True,
+    )
+
+    assert result is not None
+    assert result.id == existing.id
+    assert result.idempotency_key == key
+    assert result.state == "sent"
+    assert result.retry_count == 4
+    assert _intent_count(recovery_db) == 1
+
+
+def test_stage_recovery_validates_association_after_recognised_duplicate(
+    recovery_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Insert duplicate recovery rejects committed row with wrong idempotency key."""
+    invoice_id = 42
+    _seed_committed_intent(
+        recovery_db,
+        invoice_id=invoice_id,
+        idempotency_key="vyon:invoice:corrupt",
+    )
+    _simulate_concurrent_insert_race(
+        recovery_db,
+        monkeypatch,
+        duplicate_constraint_token=UQ_INVOICE_WHATSAPP_INTENTS_INVOICE,
+    )
+
+    with pytest.raises(InvoiceWhatsappIntentError, match="association_mismatch"):
+        stage_invoice_whatsapp_delivery_intent(
+            recovery_db,
+            invoice_id=invoice_id,
+            member_id=1,
+            subscription_id=1,
+            send_invoice_on_whatsapp=True,
+        )
+    assert _intent_count(recovery_db) == 1
