@@ -11,11 +11,13 @@ from calendar import monthrange
 from dataclasses import asdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import Literal
 from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy.orm import Session
 
 from core.config import settings
+from core.membership_business_date import membership_business_today
 from core.membership_lifecycle import (
     ASSIGNMENT_INTENT_CONVERSION,
     ASSIGNMENT_INTENT_NEW,
@@ -24,7 +26,7 @@ from core.membership_lifecycle import (
     STATUS_SCHEDULED,
     is_effective_active,
 )
-from models import Invoice, MembershipPlan, MembershipSubscription
+from models import Invoice, Member, MembershipPlan, MembershipSubscription
 from services.membership_lifecycle_service import (
     EffectiveMembershipConflictError,
     InvalidLifecycleTransitionError,
@@ -251,7 +253,7 @@ class SubscriptionService:
 
     def sync_expired_subscriptions(self) -> None:
         """Mark overdue active subscriptions expired, resume stack, sync device."""
-        today = date.today()
+        today = membership_business_today()
         expired = self.repo.list_expired_subscriptions(today=today)
         if not expired:
             return
@@ -272,23 +274,69 @@ class SubscriptionService:
                 self.db.rollback()
                 raise
 
-        self._sync_device_access_for_members(affected_member_ids)
+        self.run_nightly_device_deactivation(today=today, extra_member_ids=affected_member_ids)
+
+    def run_nightly_device_deactivation(
+        self,
+        *,
+        today: date | None = None,
+        extra_member_ids: set[int] | None = None,
+    ) -> dict[str, int]:
+        """
+        Queue Group 2 for members without effective membership (nightly deactivation only).
+        """
+        business_today = today or membership_business_today()
+        member_ids = self.repo.list_member_ids_needing_device_disable(business_today)
+        if extra_member_ids:
+            for member_id in extra_member_ids:
+                if not self.repo.member_has_active_membership(member_id, business_today):
+                    member_ids.add(member_id)
+        disabled, still_enabled = self._sync_device_access_for_members(
+            member_ids,
+            direction="deactivate_only",
+            today=business_today,
+        )
+        return {
+            "members_device_synced": len(member_ids),
+            "members_disabled_on_device": disabled,
+            "members_still_enabled_on_device": still_enabled,
+        }
+
+    def run_morning_device_access_reactivation(self) -> dict[str, int | str]:
+        """
+        Morning recovery (7:00 Asia/Kolkata): reactivate Group 1 for entitled members
+        currently marked deactivated on device.
+        """
+        today = membership_business_today()
+        member_ids = self.repo.list_member_ids_deactivated_with_effective_membership(today)
+        member_id_set = set(member_ids)
+        disabled, still_enabled = self._sync_device_access_for_members(
+            member_id_set,
+            direction="reactivate_only",
+            today=today,
+        )
+        return {
+            "run_date": today.isoformat(),
+            "members_candidates": len(member_ids),
+            "members_device_synced": len(member_id_set),
+            "members_disabled_on_device": disabled,
+            "members_still_enabled_on_device": still_enabled,
+        }
 
     def run_nightly_expired_membership_sync(self) -> dict[str, int | str]:
         """
-        Intended for daily cron: flip overdue subscriptions and queue device updates
-        only for members who expired tonight or still need Grp=2 (see
-        ``device_access_enabled`` on members).
+        Nightly cron: expire overdue subscriptions, activate scheduled successors,
+        then deactivate device access (Group 2 only).
         """
-        today = date.today()
+        today = membership_business_today()
         expired = self.repo.list_expired_subscriptions(today=today)
         subscriptions_marked_expired = len(expired)
         lifecycle = MembershipLifecycleService(self.db)
-        member_ids: set[int] = set()
+        lifecycle_affected: set[int] = set()
         for member_id in sorted({row.member_id for row in expired}):
             try:
                 lifecycle.lock_member_for_lifecycle(member_id)
-                member_ids.update(
+                lifecycle_affected.update(
                     self._sync_expired_subscriptions_for_member(
                         member_id,
                         today,
@@ -300,19 +348,37 @@ class SubscriptionService:
                 self.db.rollback()
                 raise
 
-        member_ids |= self.repo.list_member_ids_needing_device_disable(today)
-        disabled, still_enabled = self._sync_device_access_for_members(member_ids)
+        device_stats = self.run_nightly_device_deactivation(
+            today=today,
+            extra_member_ids=lifecycle_affected,
+        )
 
         return {
             "run_date": today.isoformat(),
             "subscriptions_marked_expired": subscriptions_marked_expired,
-            "members_device_synced": len(member_ids),
-            "members_disabled_on_device": disabled,
-            "members_still_enabled_on_device": still_enabled,
+            **device_stats,
         }
 
-    def _sync_device_access_for_members(self, member_ids: set[int]) -> tuple[int, int]:
-        """Queue Grp=1/2 USERINFO updates (Pri=0) so device access matches membership."""
+    @staticmethod
+    def _member_device_access_matches_entitlement(member: Member, *, enabled: bool) -> bool:
+        """True when persisted device-access fields already match membership entitlement."""
+        expected_grp = (
+            settings.device_access_group_active
+            if enabled
+            else settings.device_access_group_denied
+        )
+        if member.device_access_enabled is None or member.device_access_grp is None:
+            return False
+        return member.device_access_enabled == enabled and member.device_access_grp == expected_grp
+
+    def _sync_device_access_for_members(
+        self,
+        member_ids: set[int],
+        *,
+        direction: Literal["deactivate_only", "reactivate_only", "match_entitlement"] = "match_entitlement",
+        today: date | None = None,
+    ) -> tuple[int, int]:
+        """Queue Grp USERINFO updates subject to ``direction`` and PUSH registration guards."""
         disabled = 0
         still_enabled = 0
         if not member_ids or not settings.device_push_enabled:
@@ -320,13 +386,32 @@ class SubscriptionService:
 
         from services.push_device_service import PushDeviceService
 
-        today = date.today()
+        business_today = today or membership_business_today()
         push = PushDeviceService(self.db)
         for member_id in member_ids:
             member = self.repo.get_member_by_id(member_id)
             if not member:
                 continue
-            enabled = self.repo.member_has_active_membership(member_id, today)
+            entitled = self.repo.member_has_active_membership(member_id, business_today)
+            if direction == "deactivate_only":
+                if entitled:
+                    still_enabled += 1
+                    continue
+                enabled = False
+            elif direction == "reactivate_only":
+                if not entitled:
+                    disabled += 1
+                    continue
+                enabled = True
+            else:
+                enabled = entitled
+
+            if self._member_device_access_matches_entitlement(member, enabled=enabled):
+                if enabled:
+                    still_enabled += 1
+                else:
+                    disabled += 1
+                continue
             try:
                 push.set_member_access_on_devices(
                     member_id,
@@ -455,7 +540,7 @@ class SubscriptionService:
         if not plan:
             raise PlanNotFoundError("Membership plan not found")
 
-        today = date.today()
+        today = membership_business_today()
         lifecycle = MembershipLifecycleService(self.db)
 
         try:
@@ -536,6 +621,7 @@ class SubscriptionService:
                 member_id,
                 intent=assignment_intent,
                 today=today,
+                new_start_date=effective_start,
             )
             row = self.repo.create_subscription(row)
             if paused_superseded is not None:
@@ -545,13 +631,15 @@ class SubscriptionService:
                     pause_effective_id=paused_superseded.id,
                     today=today,
                 )
-            if (
-                assignment_intent == ASSIGNMENT_INTENT_RENEW
-                and row.status == STATUS_SCHEDULED
-                and renew_anchor is not None
-                and renew_anchor.id != row.id
-            ):
-                lifecycle.link_scheduled_renewal_to_anchor(row, anchor=renew_anchor)
+            if row.status == STATUS_SCHEDULED:
+                anchor = renew_anchor
+                if anchor is None and assignment_intent in (
+                    ASSIGNMENT_INTENT_NEW,
+                    ASSIGNMENT_INTENT_CONVERSION,
+                ):
+                    anchor = lifecycle.get_effective_active(member_id, today)
+                if anchor is not None and anchor.id != row.id:
+                    lifecycle.link_scheduled_renewal_to_anchor(row, anchor=anchor)
             invoice.subscription_id = row.id
             self.invoice_repo.create_invoice(invoice)
             self.db.commit()
@@ -593,7 +681,7 @@ class SubscriptionService:
         bonus_duration_value: int | None = None,
         bonus_duration_unit: str | None = None,
     ) -> tuple[SubscriptionResponse, list[dict]]:
-        effective_start = start_date or date.today()
+        effective_start = start_date or membership_business_today()
         return self.assign_subscription(
             member_id=member_id,
             plan_id=plan_id,
@@ -626,7 +714,7 @@ class SubscriptionService:
         if row.status not in {"active", "expired"}:
             raise SubscriptionConflictError("Only active or expired subscriptions can change plan")
 
-        today = date.today()
+        today = membership_business_today()
         lifecycle = MembershipLifecycleService(self.db)
         try:
             lifecycle.lock_member_for_lifecycle(row.member_id)
@@ -739,7 +827,7 @@ class SubscriptionService:
         """
         row = self._subscription_visible_or_raise(subscription_id)
 
-        today = date.today()
+        today = membership_business_today()
         lifecycle = MembershipLifecycleService(self.db)
         try:
             lifecycle.lock_member_for_lifecycle(row.member_id)

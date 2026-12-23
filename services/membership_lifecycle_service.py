@@ -586,12 +586,18 @@ class MembershipLifecycleService:
         *,
         intent: str,
         today: date,
+        new_start_date: date | None = None,
     ) -> MembershipSubscription | None:
         """
         For non-renew assignments: pause the current effective membership so the new
         term can become active without overlapping effective access.
+
+        When the new term starts on a future business date, the current membership
+        stays effective until that date; linking uses scheduled wait instead of pause.
         """
         if intent == ASSIGNMENT_INTENT_RENEW:
+            return None
+        if new_start_date is not None and new_start_date > today:
             return None
 
         effective = self.get_effective_active(member_id, today)
@@ -610,7 +616,7 @@ class MembershipLifecycleService:
         start_date: date,
         today: date,
     ) -> str:
-        if intent == ASSIGNMENT_INTENT_RENEW and start_date > today:
+        if start_date > today:
             return STATUS_SCHEDULED
         return STATUS_ACTIVE
 

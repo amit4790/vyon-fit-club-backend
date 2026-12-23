@@ -8,6 +8,7 @@ import json
 import sys
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +34,13 @@ VALID_ENV = {
     "API_BASE_URL": HTTPS_BASE,
     "CRON_SECRET": "test-secret",
 }
+NIGHT_ARGV = ["run_expiry_sync.py", "night"]
+MORNING_ARGV = ["run_expiry_sync.py", "morning"]
+SCHEDULED_ARGV = ["run_expiry_sync.py", "scheduled"]
+
+
+def _utc(hour: int, minute: int) -> datetime:
+    return datetime(2026, 6, 15, hour, minute, tzinfo=timezone.utc)
 
 
 def _success_response(payload: dict) -> MagicMock:
@@ -315,6 +323,32 @@ def _mock_urlopen_factory(
 
 
 @patch.dict("os.environ", VALID_ENV, clear=True)
+def test_missing_execution_mode_fails():
+    assert runner.main(["run_expiry_sync.py"]) == 1
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_invalid_execution_mode_fails():
+    assert runner.main(["run_expiry_sync.py", "noon"]) == 1
+
+
+def test_parse_execution_mode_night_morning_and_scheduled():
+    assert runner.parse_execution_mode(["script.py", "night"]) == "night"
+    assert runner.parse_execution_mode(["script.py", "MORNING"]) == "morning"
+    assert runner.parse_execution_mode(["script.py", "scheduled"]) == "scheduled"
+
+
+def test_parse_execution_mode_rejects_missing():
+    with pytest.raises(runner.ConfigError, match="Execution mode required"):
+        runner.parse_execution_mode(["script.py"])
+
+
+def test_parse_execution_mode_rejects_invalid():
+    with pytest.raises(runner.ConfigError, match="Invalid execution mode"):
+        runner.parse_execution_mode(["script.py", "weekly"])
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
 def test_main_both_success():
     expiry = _success_response(
         {
@@ -337,12 +371,14 @@ def test_main_both_success():
     )
     mock = _mock_urlopen_factory([expiry, purge])
     with patch("run_expiry_sync.urllib.request.urlopen", mock):
-        assert runner.main() == 0
+        assert runner.main(NIGHT_ARGV) == 0
     assert len(mock.calls) == 2
     assert mock.calls[0].get_full_url().endswith(runner.EXPIRY_SYNC_PATH)
     assert mock.calls[1].get_full_url().endswith(runner.PURGE_ATTENDANCE_PATH)
     assert mock.calls[0].headers["X-cron-secret"] == "test-secret"
     assert mock.calls[1].headers["X-cron-secret"] == "test-secret"
+    for url in (c.get_full_url() for c in mock.calls):
+        assert runner.REACTIVATE_DEVICE_ACCESS_PATH not in url
 
 
 @patch.dict("os.environ", VALID_ENV, clear=True)
@@ -350,7 +386,7 @@ def test_main_expiry_success_purge_fails():
     expiry = _success_response({"message": "ok", "run_date": "2026-12-10"})
     mock = _mock_urlopen_factory([expiry, 500])
     with patch("run_expiry_sync.urllib.request.urlopen", mock):
-        assert runner.main() == 1
+        assert runner.main(NIGHT_ARGV) == 1
     assert len(mock.calls) == 2
 
 
@@ -365,7 +401,7 @@ def test_main_expiry_fails_purge_success():
     )
     mock = _mock_urlopen_factory([500, purge])
     with patch("run_expiry_sync.urllib.request.urlopen", mock):
-        assert runner.main() == 1
+        assert runner.main(NIGHT_ARGV) == 1
     assert len(mock.calls) == 2
 
 
@@ -373,7 +409,7 @@ def test_main_expiry_fails_purge_success():
 def test_main_both_fail():
     mock = _mock_urlopen_factory([500, 401])
     with patch("run_expiry_sync.urllib.request.urlopen", mock):
-        assert runner.main() == 1
+        assert runner.main(NIGHT_ARGV) == 1
     assert len(mock.calls) == 2
 
 
@@ -381,7 +417,7 @@ def test_main_both_fail():
 def test_main_runs_purge_even_when_expiry_fails():
     mock = _mock_urlopen_factory([500, 500])
     with patch("run_expiry_sync.urllib.request.urlopen", mock):
-        runner.main()
+        runner.main(NIGHT_ARGV)
     assert len(mock.calls) == 2
     assert mock.calls[1].get_full_url().endswith(runner.PURGE_ATTENDANCE_PATH)
 
@@ -393,7 +429,7 @@ def test_main_runs_purge_even_when_expiry_fails():
     side_effect=RuntimeError("must not appear in logs"),
 )
 def test_main_unexpected_expiry_exception_still_runs_purge(mock_expiry, mock_purge):
-    assert runner.main() == 1
+    assert runner.main(NIGHT_ARGV) == 1
     mock_expiry.assert_called_once()
     mock_purge.assert_called_once()
 
@@ -405,6 +441,148 @@ def test_main_unexpected_expiry_exception_still_runs_purge(mock_expiry, mock_pur
 )
 @patch("run_expiry_sync.execute_expiry_sync", return_value=0)
 def test_main_unexpected_purge_exception_after_expiry_success(mock_expiry, mock_purge):
-    assert runner.main() == 1
+    assert runner.main(NIGHT_ARGV) == 1
     mock_expiry.assert_called_once()
     mock_purge.assert_called_once()
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+@patch("run_expiry_sync.urllib.request.urlopen")
+def test_morning_mode_calls_reactivation_once(mock_urlopen):
+    mock_urlopen.return_value = _success_response(
+        {
+            "message": "Morning device access reactivation completed",
+            "run_date": "2026-12-24",
+            "members_candidates": 2,
+            "members_device_synced": 2,
+            "members_disabled_on_device": 0,
+            "members_still_enabled_on_device": 2,
+        }
+    )
+    assert runner.main(MORNING_ARGV) == 0
+    mock_urlopen.assert_called_once()
+    request = mock_urlopen.call_args[0][0]
+    assert request.get_full_url() == f"{HTTPS_BASE}{runner.REACTIVATE_DEVICE_ACCESS_PATH}"
+    assert request.headers["X-cron-secret"] == "test-secret"
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+@patch("run_expiry_sync.execute_reactivate_device_access", return_value=0)
+@patch("run_expiry_sync.execute_purge_attendance")
+@patch("run_expiry_sync.execute_expiry_sync")
+def test_night_mode_never_calls_morning_reactivation(
+    mock_expiry, mock_purge, mock_reactivate
+):
+    mock_expiry.return_value = 0
+    mock_purge.return_value = 0
+    assert runner.main(NIGHT_ARGV) == 0
+    mock_expiry.assert_called_once()
+    mock_purge.assert_called_once()
+    mock_reactivate.assert_not_called()
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+@patch("run_expiry_sync.execute_reactivate_device_access", return_value=0)
+@patch("run_expiry_sync.execute_purge_attendance")
+@patch("run_expiry_sync.execute_expiry_sync")
+def test_morning_mode_never_calls_expiry_or_purge(
+    mock_expiry, mock_purge, mock_reactivate
+):
+    assert runner.main(MORNING_ARGV) == 0
+    mock_reactivate.assert_called_once()
+    mock_expiry.assert_not_called()
+    mock_purge.assert_not_called()
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_morning_mode_http_failure_nonzero_exit():
+    err = urllib.error.HTTPError(
+        url=f"{HTTPS_BASE}{runner.REACTIVATE_DEVICE_ACCESS_PATH}",
+        code=500,
+        msg="Error",
+        hdrs=None,
+        fp=io.BytesIO(b'{"detail":"error"}'),
+    )
+    with patch("run_expiry_sync.urllib.request.urlopen", side_effect=err):
+        assert runner.main(MORNING_ARGV) == 1
+
+
+@patch.dict("os.environ", VALID_ENV, clear=True)
+def test_morning_mode_timeout_nonzero_exit():
+    err = urllib.error.URLError("timed out")
+    with patch("run_expiry_sync.urllib.request.urlopen", side_effect=err):
+        assert runner.main(MORNING_ARGV) == 1
+
+
+class TestScheduledDispatch:
+    def test_resolve_morning_at_0130_utc(self):
+        assert runner.resolve_scheduled_execution_mode(_utc(1, 30)) == "morning"
+
+    def test_resolve_night_at_1630_utc(self):
+        assert runner.resolve_scheduled_execution_mode(_utc(16, 30)) == "night"
+
+    def test_window_last_minute_morning(self):
+        assert runner.resolve_scheduled_execution_mode(_utc(1, 44)) == "morning"
+
+    def test_window_last_minute_night(self):
+        assert runner.resolve_scheduled_execution_mode(_utc(16, 44)) == "night"
+
+    def test_hour_one_without_minute_thirty_fails(self):
+        with pytest.raises(runner.ConfigError, match="outside permitted UTC windows"):
+            runner.resolve_scheduled_execution_mode(_utc(1, 0))
+
+    def test_after_morning_window_fails(self):
+        with pytest.raises(runner.ConfigError, match="outside permitted UTC windows"):
+            runner.resolve_scheduled_execution_mode(_utc(1, 45))
+
+    def test_after_night_window_fails(self):
+        with pytest.raises(runner.ConfigError, match="outside permitted UTC windows"):
+            runner.resolve_scheduled_execution_mode(_utc(16, 45))
+
+    def test_before_night_window_fails(self):
+        with pytest.raises(runner.ConfigError, match="outside permitted UTC windows"):
+            runner.resolve_scheduled_execution_mode(_utc(16, 29))
+
+    @patch.dict("os.environ", VALID_ENV, clear=True)
+    @patch("run_expiry_sync.execute_reactivate_device_access", return_value=0)
+    @patch("run_expiry_sync.execute_purge_attendance")
+    @patch("run_expiry_sync.execute_expiry_sync")
+    def test_scheduled_0130_runs_morning_only(self, mock_expiry, mock_purge, mock_reactivate):
+        assert runner.main(SCHEDULED_ARGV, now_utc=_utc(1, 30)) == 0
+        mock_reactivate.assert_called_once()
+        mock_expiry.assert_not_called()
+        mock_purge.assert_not_called()
+
+    @patch.dict("os.environ", VALID_ENV, clear=True)
+    @patch("run_expiry_sync.execute_reactivate_device_access")
+    @patch("run_expiry_sync.execute_purge_attendance", return_value=0)
+    @patch("run_expiry_sync.execute_expiry_sync", return_value=0)
+    def test_scheduled_1630_runs_night_only(self, mock_expiry, mock_purge, mock_reactivate):
+        assert runner.main(SCHEDULED_ARGV, now_utc=_utc(16, 30)) == 0
+        mock_expiry.assert_called_once()
+        mock_purge.assert_called_once()
+        mock_reactivate.assert_not_called()
+
+    @patch.dict("os.environ", VALID_ENV, clear=True)
+    @patch("run_expiry_sync.execute_reactivate_device_access")
+    @patch("run_expiry_sync.execute_purge_attendance")
+    @patch("run_expiry_sync.execute_expiry_sync")
+    def test_scheduled_outside_window_no_api_calls(
+        self, mock_expiry, mock_purge, mock_reactivate
+    ):
+        assert runner.main(SCHEDULED_ARGV, now_utc=_utc(12, 0)) == 1
+        mock_expiry.assert_not_called()
+        mock_purge.assert_not_called()
+        mock_reactivate.assert_not_called()
+
+    @patch.dict("os.environ", VALID_ENV, clear=True)
+    @patch("run_expiry_sync.execute_reactivate_device_access")
+    @patch("run_expiry_sync.execute_purge_attendance")
+    @patch("run_expiry_sync.execute_expiry_sync")
+    def test_scheduled_delayed_past_window_no_api_calls(
+        self, mock_expiry, mock_purge, mock_reactivate
+    ):
+        assert runner.main(SCHEDULED_ARGV, now_utc=_utc(16, 50)) == 1
+        mock_expiry.assert_not_called()
+        mock_purge.assert_not_called()
+        mock_reactivate.assert_not_called()

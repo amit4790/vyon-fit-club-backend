@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from core.config import settings
 from database import get_db
 from schemas.attendance import AttendancePurgeResponse
-from schemas.subscription import ExpiredMembershipCronResponse
+from schemas.subscription import ExpiredMembershipCronResponse, MorningDeviceAccessCronResponse
 from services.attendance_service import AttendanceService
 from services.subscription_service import SubscriptionService
 
@@ -40,7 +40,7 @@ def cron_purge_attendance(
     """
     Purge punches outside the calendar retention window and trim raw device logs.
 
-    Invoked daily by the existing Render Cron Job via ``scripts/run_expiry_sync.py``
+    Invoked by the existing Render Cron Job via ``scripts/run_expiry_sync.py night``
     (same job as membership expiry sync). Daily runs are intentional: raw device
     logs use a short rolling window, and idempotent purge is safe between month
     boundaries.
@@ -66,19 +66,42 @@ def cron_sync_expired_memberships(
     x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
 ) -> ExpiredMembershipCronResponse:
     """
-    Mark subscriptions past end_date as expired and queue ZKTeco access updates for
-    members who expired tonight or lack a valid plan and are not yet marked denied
-    on device (``members.device_access_enabled`` / Grp=2).
+    Expire overdue subscriptions, activate scheduled successors, then queue Group 2
+  (denied) for members without effective membership. Never reactivates (Group 1).
 
-    Intended schedule: once daily (e.g. 00:30 IST / 19:00 UTC previous day).
+    Intended schedule: nightly (e.g. 00:30 Asia/Kolkata). See ``docs/device-access-cron-jobs.md``.
     Auth: header ``X-Cron-Secret`` must match ``CRON_SECRET``.
     """
     _require_cron_secret(x_cron_secret)
     result = SubscriptionService(db).run_nightly_expired_membership_sync()
     return ExpiredMembershipCronResponse(
-        message="Expired membership device sync completed",
+        message="Nightly membership expiry and device deactivation completed",
         run_date=str(result["run_date"]),
         subscriptions_marked_expired=int(result["subscriptions_marked_expired"]),
+        members_device_synced=int(result["members_device_synced"]),
+        members_disabled_on_device=int(result["members_disabled_on_device"]),
+        members_still_enabled_on_device=int(result["members_still_enabled_on_device"]),
+    )
+
+
+@router.post("/reactivate-device-access", response_model=MorningDeviceAccessCronResponse)
+def cron_reactivate_device_access(
+    db: Session = Depends(get_db),
+    x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
+) -> MorningDeviceAccessCronResponse:
+    """
+    Morning recovery: Group 1 for members currently marked deactivated who have
+    effective membership today (Asia/Kolkata). Does not deactivate.
+
+    Intended schedule: daily 07:00 Asia/Kolkata (01:30 UTC). See ``docs/device-access-cron-jobs.md``.
+    Auth: header ``X-Cron-Secret`` must match ``CRON_SECRET``.
+    """
+    _require_cron_secret(x_cron_secret)
+    result = SubscriptionService(db).run_morning_device_access_reactivation()
+    return MorningDeviceAccessCronResponse(
+        message="Morning device access reactivation sweep completed",
+        run_date=str(result["run_date"]),
+        members_candidates=int(result["members_candidates"]),
         members_device_synced=int(result["members_device_synced"]),
         members_disabled_on_device=int(result["members_disabled_on_device"]),
         members_still_enabled_on_device=int(result["members_still_enabled_on_device"]),
