@@ -280,15 +280,16 @@ class SubscriptionRepository:
         """
         has_active = self._member_has_active_membership_exists(today)
         grp_denied = settings.device_access_group_denied
-        matches_denied_device = and_(
-            Member.device_access_enabled.is_(False),
-            Member.device_access_grp == grp_denied,
+        not_fully_denied = or_(
+            Member.device_access_enabled.is_not(False),
+            Member.device_access_grp.is_(None),
+            Member.device_access_grp != grp_denied,
         )
         statement = select(Member.id).where(
             Member.deleted_at.is_(None),
             Member.status == "active",
             ~has_active,
-            ~matches_denied_device,
+            not_fully_denied,
         )
         return set(self.db.execute(statement).scalars().all())
 
