@@ -98,6 +98,8 @@ class Settings(BaseSettings):
     gms_vyon_broadcast_sso_request_timeout_seconds: float = 15.0
     gms_vyon_broadcast_sso_request_skew_seconds: int = 90
     gms_members_integration_organization_slug: str = "vyon"
+    # AsyncBiz platform organisation UUID for deferred invoice WhatsApp intents (W2). Optional until enabled.
+    gms_vyon_organization_id: str = ""
 
     # Mobile OTP / PIN auth
     mobile_otp_ttl_seconds: int = 300

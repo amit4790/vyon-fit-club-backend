@@ -122,6 +122,10 @@ from services.invoice_service import (
     InvoiceService,
     SubscriptionNotFoundError,
 )
+from services.invoice_whatsapp_intent_service import (
+    InvoiceWhatsappIntentConfigurationError,
+    InvoiceWhatsappIntentError,
+)
 from services.membership_lifecycle_service import (
     EffectiveMembershipConflictError,
     InvalidLifecycleTransitionError,
@@ -879,6 +883,10 @@ def capture_subscription_payment(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except InvalidPaymentAmountError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except InvoiceWhatsappIntentConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except InvoiceWhatsappIntentError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
     return CapturePaymentResponse(message="Payment saved successfully", data=invoice)
 

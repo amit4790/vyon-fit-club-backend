@@ -75,6 +75,7 @@ class CapturePaymentRequest(BaseModel):
     payment_date: date = Field(default_factory=date.today)
     counsellor: str | None = Field(default=None, max_length=120)
     notes: str | None = Field(default=None, max_length=500)
+    send_invoice_on_whatsapp: bool = False
 
     @model_validator(mode="after")
     def validate_amounts(self) -> "CapturePaymentRequest":

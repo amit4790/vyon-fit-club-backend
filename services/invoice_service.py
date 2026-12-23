@@ -20,6 +20,7 @@ from services.member_visibility_service import MemberVisibilityService
 from schemas.invoice import CapturePaymentRequest, InvoiceResponse
 from services.invoice_pdf_service import InvoicePdfPayload, InvoicePdfService
 from services.notification_service import DeliveryResult, NotificationService
+from services.invoice_whatsapp_intent_service import stage_invoice_whatsapp_delivery_intent
 
 
 class InvoiceNotFoundError(Exception):
@@ -314,6 +315,13 @@ class InvoiceService:
             )
 
             invoice.invoice_pdf_path = pdf_path
+            stage_invoice_whatsapp_delivery_intent(
+                self.db,
+                invoice_id=invoice.id,
+                member_id=subscription.member_id,
+                subscription_id=subscription_id,
+                send_invoice_on_whatsapp=payload.send_invoice_on_whatsapp,
+            )
             self.db.commit()
             self.db.refresh(invoice)
         except Exception:
