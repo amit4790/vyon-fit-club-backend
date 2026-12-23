@@ -5,11 +5,12 @@ from __future__ import annotations
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Identity, Index, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import Date, DateTime, ForeignKey, Identity, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
+from models.db_types import BigIntIdentityPk
 
 
 class InvoiceWhatsappDeliveryIntent(Base):
@@ -22,7 +23,7 @@ class InvoiceWhatsappDeliveryIntent(Base):
         Index("ix_invoice_whatsapp_intents_dispatch", "dispatch_date_ist", "state"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntIdentityPk, Identity(), primary_key=True)
     organization_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
     invoice_id: Mapped[int] = mapped_column(ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False)
     member_id: Mapped[int] = mapped_column(Integer, nullable=False)

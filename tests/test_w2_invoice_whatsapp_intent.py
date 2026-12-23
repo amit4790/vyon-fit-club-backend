@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import date, datetime, timezone
 from uuid import UUID
 
@@ -306,6 +307,120 @@ def test_welcome_on_capture_path(w2_db: Session) -> None:
     _capture(w2_db, sub.id, send_invoice_on_whatsapp=True)
     intent = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
     assert intent.membership_message_class == WELCOME
+
+
+def test_sqlite_fixture_generates_intent_primary_key_without_explicit_id(w2_db: Session) -> None:
+    plan, member = _plan(w2_db), _member(w2_db, "9100000020")
+    sub, _ = _subscription(w2_db, member, plan)
+    invoice = w2_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
+    row = stage_invoice_whatsapp_delivery_intent(
+        w2_db,
+        invoice_id=invoice.id,
+        member_id=member.id,
+        subscription_id=sub.id,
+        send_invoice_on_whatsapp=True,
+    )
+    assert row is not None
+    assert row.id is not None
+    assert int(row.id) >= 1
+
+
+def test_unrelated_integrity_error_is_not_treated_as_idempotent_duplicate(w2_db: Session) -> None:
+    plan, member = _plan(w2_db), _member(w2_db, "9100000021")
+    sub, _ = _subscription(w2_db, member, plan)
+    with pytest.raises(InvoiceWhatsappIntentError):
+        stage_invoice_whatsapp_delivery_intent(
+            w2_db,
+            invoice_id=9_999_999,
+            member_id=member.id,
+            subscription_id=sub.id,
+            send_invoice_on_whatsapp=True,
+        )
+
+
+def test_existing_sent_intent_not_reset_on_repeat_staging(w2_db: Session) -> None:
+    plan, member = _plan(w2_db), _member(w2_db, "9100000022")
+    sub, _ = _subscription(w2_db, member, plan)
+    invoice = w2_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
+    first = stage_invoice_whatsapp_delivery_intent(
+        w2_db,
+        invoice_id=invoice.id,
+        member_id=member.id,
+        subscription_id=sub.id,
+        send_invoice_on_whatsapp=True,
+    )
+    assert first is not None
+    first.state = "sent"
+    first.retry_count = 4
+    w2_db.flush()
+    again = stage_invoice_whatsapp_delivery_intent(
+        w2_db,
+        invoice_id=invoice.id,
+        member_id=member.id,
+        subscription_id=sub.id,
+        send_invoice_on_whatsapp=True,
+    )
+    assert again is not None
+    assert again.state == "sent"
+    assert again.retry_count == 4
+
+
+def test_concurrent_duplicate_staging_sqlite_best_effort(w2_db: Session) -> None:
+    """Two sessions racing to stage the same invoice — SQLite serializes; not a Postgres proof."""
+    plan, member = _plan(w2_db), _member(w2_db, "9100000023")
+    sub, _ = _subscription(w2_db, member, plan)
+    invoice = w2_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
+    engine = w2_db.get_bind()
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    barrier = threading.Barrier(2)
+    results: list[int | Exception] = []
+
+    def worker() -> None:
+        session = factory()
+        try:
+            barrier.wait(timeout=10)
+            row = stage_invoice_whatsapp_delivery_intent(
+                session,
+                invoice_id=invoice.id,
+                member_id=member.id,
+                subscription_id=sub.id,
+                send_invoice_on_whatsapp=True,
+            )
+            session.commit()
+            assert row is not None
+            results.append(row.id)
+        except Exception as exc:  # noqa: BLE001
+            session.rollback()
+            results.append(exc)
+        finally:
+            session.close()
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+    assert w2_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 1
+    ids = [r for r in results if isinstance(r, int)]
+    assert len(ids) >= 1
+
+
+def test_capture_partial_payment_unchanged_when_flag_false(w2_db: Session) -> None:
+    plan, member = _plan(w2_db), _member(w2_db, "9100000024")
+    sub, _ = _subscription(w2_db, member, plan)
+    captured = InvoiceService(w2_db).capture_payment_for_subscription(
+        subscription_id=sub.id,
+        payload=CapturePaymentRequest(
+            final_amount_received=1050.0,
+            amount_paid_today=500.0,
+            payment_mode="cash",
+            send_invoice_on_whatsapp=False,
+        ),
+    )
+    assert captured.status == "partial"
+    assert captured.outstanding_balance == pytest.approx(550.0)
+    assert w2_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
 
 
 def test_renewal_on_capture_path(w2_db: Session) -> None:

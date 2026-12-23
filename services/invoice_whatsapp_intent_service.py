@@ -38,6 +38,21 @@ def dispatch_date_ist_for_now(now: datetime | None = None) -> date:
     return current.astimezone(IST).date()
 
 
+def _integrity_error_is_duplicate_invoice(exc: IntegrityError) -> bool:
+    """True only when the invoice_id unique constraint fired (safe idempotent recovery)."""
+    orig = getattr(exc, "orig", None)
+    message = str(orig or exc).lower()
+    return "uq_invoice_whatsapp_intents_invoice" in message or (
+        "invoice_whatsapp_delivery_intents" in message and "invoice_id" in message and "unique" in message
+    )
+
+
+def _existing_intent_for_invoice(session: Session, invoice_id: int) -> InvoiceWhatsappDeliveryIntent | None:
+    return session.execute(
+        select(InvoiceWhatsappDeliveryIntent).where(InvoiceWhatsappDeliveryIntent.invoice_id == invoice_id)
+    ).scalar_one_or_none()
+
+
 def resolve_trusted_organization_id() -> UUID:
     raw = (settings.gms_vyon_organization_id or "").strip()
     if not raw:
@@ -67,39 +82,38 @@ def stage_invoice_whatsapp_delivery_intent(
     organization_id = resolve_trusted_organization_id()
     idempotency_key = invoice_whatsapp_idempotency_key(invoice_id)
 
-    existing = session.execute(
-        select(InvoiceWhatsappDeliveryIntent).where(InvoiceWhatsappDeliveryIntent.invoice_id == invoice_id)
-    ).scalar_one_or_none()
-    if existing is not None:
-        return existing
+    with session.no_autoflush:
+        existing = _existing_intent_for_invoice(session, invoice_id)
+        if existing is not None:
+            return existing
 
-    try:
-        membership_message_class = classify_membership_message_class(
-            session,
+        try:
+            membership_message_class = classify_membership_message_class(
+                session,
+                member_id=member_id,
+                subscription_id=subscription_id,
+            )
+        except MembershipMessageClassificationError as exc:
+            raise InvoiceWhatsappIntentError(str(exc)) from exc
+
+        row = InvoiceWhatsappDeliveryIntent(
+            organization_id=organization_id,
+            invoice_id=invoice_id,
             member_id=member_id,
-            subscription_id=subscription_id,
+            idempotency_key=idempotency_key,
+            state=INTENT_STATE_PENDING,
+            dispatch_date_ist=dispatch_date_ist_for_now(now),
+            membership_message_class=membership_message_class,
         )
-    except MembershipMessageClassificationError as exc:
-        raise InvoiceWhatsappIntentError(str(exc)) from exc
-
-    row = InvoiceWhatsappDeliveryIntent(
-        organization_id=organization_id,
-        invoice_id=invoice_id,
-        member_id=member_id,
-        idempotency_key=idempotency_key,
-        state=INTENT_STATE_PENDING,
-        dispatch_date_ist=dispatch_date_ist_for_now(now),
-        membership_message_class=membership_message_class,
-    )
-    try:
-        with session.begin_nested():
-            session.add(row)
-            session.flush()
-    except IntegrityError as exc:
-        dup = session.execute(
-            select(InvoiceWhatsappDeliveryIntent).where(InvoiceWhatsappDeliveryIntent.invoice_id == invoice_id)
-        ).scalar_one_or_none()
-        if dup is not None:
-            return dup
-        raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_persist_failed") from exc
-    return row
+        try:
+            with session.begin_nested():
+                session.add(row)
+                session.flush()
+        except IntegrityError as exc:
+            if not _integrity_error_is_duplicate_invoice(exc):
+                raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_persist_failed") from exc
+            dup = _existing_intent_for_invoice(session, invoice_id)
+            if dup is not None:
+                return dup
+            raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_persist_failed") from exc
+        return row

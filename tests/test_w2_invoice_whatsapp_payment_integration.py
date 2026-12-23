@@ -234,6 +234,105 @@ def test_http_capture_renewal_classifies_intent(admin_client: TestClient, paymen
     assert intent.membership_message_class == "renewal"
 
 
+def test_http_capture_malformed_org_returns_503(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_client: TestClient,
+    payment_db: Session,
+) -> None:
+    monkeypatch.setattr(settings, "gms_vyon_organization_id", "not-a-valid-uuid")
+    plan = _seed_plan(payment_db)
+    member = _seed_member(payment_db, "9200000006")
+    sub, _ = SubscriptionService(payment_db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        assignment_intent=ASSIGNMENT_INTENT_NEW,
+    )
+    response = admin_client.post(
+        f"/api/admin/subscriptions/{sub.id}/payment",
+        json=_payment_body(send_invoice_on_whatsapp=True),
+        headers=_auth_headers(),
+    )
+    assert response.status_code == 503
+    assert "valid UUID" in response.json()["detail"]
+
+
+def test_http_validation_error_unchanged_when_whatsapp_flag_false(admin_client: TestClient, payment_db: Session) -> None:
+    plan = _seed_plan(payment_db)
+    member = _seed_member(payment_db, "9200000007")
+    sub, _ = SubscriptionService(payment_db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        assignment_intent=ASSIGNMENT_INTENT_NEW,
+    )
+    response = admin_client.post(
+        f"/api/admin/subscriptions/{sub.id}/payment",
+        json={
+            "final_amount_received": 1050.0,
+            "amount_paid_today": 2000.0,
+            "payment_mode": "cash",
+            "send_invoice_on_whatsapp": False,
+        },
+        headers=_auth_headers(),
+    )
+    assert response.status_code == 422
+
+
+def test_http_capture_sets_idempotency_key_and_dispatch_date(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_client: TestClient,
+    payment_db: Session,
+) -> None:
+    monkeypatch.setattr(
+        "services.invoice_whatsapp_intent_service.dispatch_date_ist_for_now",
+        lambda now=None: date(2026, 6, 2),
+    )
+    plan = _seed_plan(payment_db)
+    member = _seed_member(payment_db, "9200000008")
+    sub, _ = SubscriptionService(payment_db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        assignment_intent=ASSIGNMENT_INTENT_NEW,
+    )
+    response = admin_client.post(
+        f"/api/admin/subscriptions/{sub.id}/payment",
+        json=_payment_body(send_invoice_on_whatsapp=True),
+        headers=_auth_headers(),
+    )
+    assert response.status_code == 200
+    intent = payment_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    invoice = payment_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
+    assert intent.idempotency_key == f"vyon:invoice:{invoice.id}"
+    assert intent.dispatch_date_ist == date(2026, 6, 2)
+    assert intent.member_id == member.id
+
+
+def test_http_partial_payment_with_flag_false(admin_client: TestClient, payment_db: Session) -> None:
+    plan = _seed_plan(payment_db)
+    member = _seed_member(payment_db, "9200000009")
+    sub, _ = SubscriptionService(payment_db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        assignment_intent=ASSIGNMENT_INTENT_NEW,
+    )
+    response = admin_client.post(
+        f"/api/admin/subscriptions/{sub.id}/payment",
+        json={
+            "final_amount_received": 1050.0,
+            "amount_paid_today": 400.0,
+            "payment_mode": "cash",
+            "send_invoice_on_whatsapp": False,
+        },
+        headers=_auth_headers(),
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["status"] == "partial"
+    assert payment_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+
+
 def test_http_payment_requires_admin_auth(admin_client: TestClient, payment_db: Session) -> None:
     plan = _seed_plan(payment_db)
     member = _seed_member(payment_db, "9200000005")
