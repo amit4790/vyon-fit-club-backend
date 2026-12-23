@@ -306,3 +306,19 @@ def test_welcome_on_capture_path(w2_db: Session) -> None:
     _capture(w2_db, sub.id, send_invoice_on_whatsapp=True)
     intent = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
     assert intent.membership_message_class == WELCOME
+
+
+def test_renewal_on_capture_path(w2_db: Session) -> None:
+    plan, member = _plan(w2_db), _member(w2_db, "9100000013")
+    first, _ = _subscription(w2_db, member, plan)
+    first.status = "expired"
+    w2_db.commit()
+    second, _ = SubscriptionService(w2_db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        assignment_intent=ASSIGNMENT_INTENT_RENEW,
+    )
+    _capture(w2_db, second.id, send_invoice_on_whatsapp=True)
+    intent = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    assert intent.membership_message_class == RENEWAL
