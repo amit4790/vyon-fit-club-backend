@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Render Cron Job runner — one script, explicit night or morning execution mode.
+"""Render Cron Job runner for vyon-sync-expired-memberships (one service, one schedule).
 
-Night (``python scripts/run_expiry_sync.py night``):
-  - POST /api/internal/cron/sync-expired-memberships
-  - POST /api/internal/cron/purge-attendance
+Production (``python scripts/run_expiry_sync.py scheduled``):
+  - Cron ``30 1,16 * * *`` UTC → at 01:30 UTC runs morning, at 16:30 UTC runs night
+  - Dispatch uses a narrow minute window around each slot (not hour-only)
 
-Morning (``python scripts/run_expiry_sync.py morning``):
-  - POST /api/internal/cron/reactivate-device-access
+Manual (``night`` / ``morning``): explicit mode for ops and tests.
 
-Configure the same Render Cron Job service twice daily with the same command and env,
-varying only the mode argument (see docs/device-access-cron-jobs.md).
+Night: sync-expired-memberships + purge-attendance.
+Morning: reactivate-device-access only.
+
+See docs/device-access-cron-jobs.md.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -33,7 +35,17 @@ DEFAULT_TIMEOUT_SECONDS = 120.0
 
 EXECUTION_MODE_NIGHT = "night"
 EXECUTION_MODE_MORNING = "morning"
-VALID_EXECUTION_MODES = frozenset({EXECUTION_MODE_NIGHT, EXECUTION_MODE_MORNING})
+EXECUTION_MODE_SCHEDULED = "scheduled"
+VALID_EXECUTION_MODES = frozenset(
+    {EXECUTION_MODE_NIGHT, EXECUTION_MODE_MORNING, EXECUTION_MODE_SCHEDULED}
+)
+
+# Render cron ``30 1,16 * * *`` UTC — match minute 30 only, not the whole hour.
+SCHEDULED_MORNING_UTC_HOUR = 1
+SCHEDULED_MORNING_UTC_MINUTE = 30
+SCHEDULED_NIGHT_UTC_HOUR = 16
+SCHEDULED_NIGHT_UTC_MINUTE = 30
+SCHEDULED_WINDOW_MINUTES = 15
 
 SAFE_EXPIRY_RESPONSE_KEYS = (
     "message",
@@ -356,21 +368,100 @@ def execute_reactivate_device_access(
 
 def parse_execution_mode(argv: list[str]) -> str:
     """
-    Require exactly one mode argument: ``night`` or ``morning``.
+    Require exactly one mode argument: ``scheduled``, ``night``, or ``morning``.
 
     ``argv`` must be the full process argv (script name at index 0).
     """
     if len(argv) != 2:
         raise ConfigError(
-            "Execution mode required: python scripts/run_expiry_sync.py night|morning"
+            "Execution mode required: python scripts/run_expiry_sync.py "
+            "scheduled|night|morning"
         )
     mode = argv[1].strip().lower()
     if mode not in VALID_EXECUTION_MODES:
         raise ConfigError(
-            f"Invalid execution mode {argv[1]!r}; use {EXECUTION_MODE_NIGHT!r} or "
+            f"Invalid execution mode {argv[1]!r}; use "
+            f"{EXECUTION_MODE_SCHEDULED!r}, {EXECUTION_MODE_NIGHT!r}, or "
             f"{EXECUTION_MODE_MORNING!r}"
         )
     return mode
+
+
+def _utc_minute_of_day(moment: datetime) -> int:
+    if moment.tzinfo is None:
+        raise ConfigError("scheduled dispatch requires timezone-aware UTC time")
+    utc = moment.astimezone(timezone.utc)
+    return utc.hour * 60 + utc.minute
+
+
+def _scheduled_window_contains(
+    minute_of_day: int,
+    *,
+    start_hour: int,
+    start_minute: int,
+    window_minutes: int,
+) -> bool:
+    start = start_hour * 60 + start_minute
+    return start <= minute_of_day < start + window_minutes
+
+
+def resolve_scheduled_execution_mode(
+    now_utc: datetime,
+    *,
+    window_minutes: int = SCHEDULED_WINDOW_MINUTES,
+) -> str:
+    """
+    Map current UTC time to ``night`` or ``morning`` for Render ``30 1,16 * * *``.
+
+    Valid only within ``window_minutes`` after 01:30 UTC (morning) or 16:30 UTC (night).
+    Hour 01 or 16 alone is insufficient (e.g. 01:00 UTC is rejected).
+    """
+    minute_of_day = _utc_minute_of_day(now_utc)
+    if _scheduled_window_contains(
+        minute_of_day,
+        start_hour=SCHEDULED_MORNING_UTC_HOUR,
+        start_minute=SCHEDULED_MORNING_UTC_MINUTE,
+        window_minutes=window_minutes,
+    ):
+        return EXECUTION_MODE_MORNING
+    if _scheduled_window_contains(
+        minute_of_day,
+        start_hour=SCHEDULED_NIGHT_UTC_HOUR,
+        start_minute=SCHEDULED_NIGHT_UTC_MINUTE,
+        window_minutes=window_minutes,
+    ):
+        return EXECUTION_MODE_NIGHT
+    raise ConfigError(
+        "Scheduled runner invoked outside permitted UTC windows "
+        f"(morning {SCHEDULED_MORNING_UTC_HOUR:02d}:"
+        f"{SCHEDULED_MORNING_UTC_MINUTE:02d}–"
+        f"{SCHEDULED_MORNING_UTC_HOUR:02d}:"
+        f"{SCHEDULED_MORNING_UTC_MINUTE + window_minutes - 1:02d}, "
+        f"night {SCHEDULED_NIGHT_UTC_HOUR:02d}:"
+        f"{SCHEDULED_NIGHT_UTC_MINUTE:02d}–"
+        f"{SCHEDULED_NIGHT_UTC_HOUR:02d}:"
+        f"{SCHEDULED_NIGHT_UTC_MINUTE + window_minutes - 1:02d} UTC)"
+    )
+
+
+def run_scheduled_mode(
+    config: RunnerConfig,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[str, int]:
+    """
+    Dispatch from ``scheduled`` mode. Returns (resolved night|morning, exit_code).
+    """
+    moment = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    resolved = resolve_scheduled_execution_mode(moment)
+    logger.info(
+        "Scheduled dispatch resolved execution_mode=%s at_utc=%s",
+        resolved,
+        moment.astimezone(timezone.utc).isoformat(),
+    )
+    if resolved == EXECUTION_MODE_NIGHT:
+        return resolved, run_night_mode(config)
+    return resolved, run_morning_mode(config)
 
 
 def run_night_mode(config: RunnerConfig) -> int:
@@ -410,7 +501,7 @@ def _run_cron_step(log_label: str, operation: Callable[[], int]) -> int:
         return 1
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, now_utc: datetime | None = None) -> int:
     argv = argv if argv is not None else sys.argv
     logging.basicConfig(
         level=logging.INFO,
@@ -424,19 +515,32 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     logger.info("Cron runner starting execution_mode=%s", mode)
-    if mode == EXECUTION_MODE_NIGHT:
-        exit_code = run_night_mode(config)
-    else:
-        exit_code = run_morning_mode(config)
+    resolved = mode
+    try:
+        if mode == EXECUTION_MODE_SCHEDULED:
+            resolved, exit_code = run_scheduled_mode(config, now_utc=now_utc)
+        elif mode == EXECUTION_MODE_NIGHT:
+            exit_code = run_night_mode(config)
+        else:
+            exit_code = run_morning_mode(config)
+    except ConfigError as exc:
+        logger.error("Configuration error: %s", exc)
+        return 1
 
     if exit_code != 0:
         logger.error(
-            "Cron runner finished with failures (execution_mode=%s exit_code=%d)",
+            "Cron runner finished with failures (requested_mode=%s resolved_mode=%s "
+            "exit_code=%d)",
             mode,
+            resolved,
             exit_code,
         )
     else:
-        logger.info("Cron runner finished successfully (execution_mode=%s)", mode)
+        logger.info(
+            "Cron runner finished successfully (requested_mode=%s resolved_mode=%s)",
+            mode,
+            resolved,
+        )
     return exit_code
 
 
