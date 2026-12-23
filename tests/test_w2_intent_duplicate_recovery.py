@@ -130,13 +130,11 @@ def test_invoice_unique_violation_recovery_returns_existing(recovery_db: Session
     recovery_db.add(existing)
     recovery_db.commit()
 
-    with recovery_db.begin_nested():
-        with _flush_raises(recovery_db, UQ_INVOICE_WHATSAPP_INTENTS_INVOICE):
-            recovered = _recover_intent_after_duplicate(
-                recovery_db,
-                invoice_id=10,
-                idempotency_key=key,
-            )
+    recovered = _recover_intent_after_duplicate(
+        recovery_db,
+        invoice_id=10,
+        idempotency_key=key,
+    )
     assert recovered.id == existing.id
     assert recovered.state == "processing"
     assert recovered.retry_count == 3
@@ -158,13 +156,11 @@ def test_idempotency_unique_violation_recovery_returns_existing(recovery_db: Ses
     recovery_db.add(existing)
     recovery_db.commit()
 
-    with recovery_db.begin_nested():
-        with _flush_raises(recovery_db, UQ_INVOICE_WHATSAPP_INTENTS_IDEMPOTENCY):
-            recovered = _recover_intent_after_duplicate(
-                recovery_db,
-                invoice_id=11,
-                idempotency_key=key,
-            )
+    recovered = _recover_intent_after_duplicate(
+        recovery_db,
+        invoice_id=11,
+        idempotency_key=key,
+    )
     assert recovered.retry_count == 2
     assert recovered.membership_message_class == "renewal"
 

@@ -295,13 +295,15 @@ def test_http_validation_error_unchanged_when_whatsapp_flag_false(admin_client: 
         f"/api/admin/subscriptions/{sub.id}/payment",
         json={
             "final_amount_received": 1050.0,
-            "amount_paid_today": 2000.0,
-            "payment_mode": "cash",
+            "amount_paid_today": 1050.0,
+            "payment_mode": "not_a_valid_mode",
             "send_invoice_on_whatsapp": False,
         },
         headers=_auth_headers(),
     )
-    assert response.status_code == 422
+    # App maps RequestValidationError → 400 (invalid body; WhatsApp flag irrelevant).
+    assert response.status_code == 400
+    assert "detail" in response.json()
 
 
 def test_http_capture_sets_idempotency_key_and_dispatch_date(
