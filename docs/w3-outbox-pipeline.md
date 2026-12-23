@@ -32,4 +32,11 @@ Uses existing `TEST_DATABASE_URL` / SQLite unit tests. Optional Postgres concurr
 
 ## Migrations
 
-No new Vyon **app** Alembic revision in W3; DDL remains `vyon_alembic` `r1s2t3u4v5w6` on Vyon Neon. GMS adds `p0b59_vyon_inbound_business_events` on **platform** Neon.
+No new Vyon **app** Alembic revision in W3; DDL remains `vyon_alembic` `r1s2t3u4v5w6` on Vyon Neon. GMS adds inbound migrations on **platform** Neon (`p0b59`, `p0b60` org FK).
+
+## Hardening
+
+- `send_invoice_on_whatsapp` defaults **false**; omitted JSON field keeps legacy payment behaviour.
+- Intent reuse validates invoice/member/subscription against persisted rows; subscription in outbox payload comes from invoice authority.
+- Duplicate outbox `event_id` with different payload raises `BusinessOutboxConflictError` (not silent success).
+- PDF generation may leave a file on disk if capture rolls back after render (pre-existing); DB intent/outbox still roll back with payment.

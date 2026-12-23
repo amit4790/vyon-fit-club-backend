@@ -22,6 +22,20 @@ def outbox_event_id_for_idempotency_key(idempotency_key: str) -> UUID:
     return uuid5(NAMESPACE_URL, f"vyon:outbox:invoice-whatsapp:{idempotency_key.strip()}")
 
 
+def _occurred_at_for_intent_outbox(
+    intent: InvoiceWhatsappDeliveryIntent,
+    *,
+    now: datetime | None,
+) -> datetime:
+    """Stable timestamp so idempotent re-staging replays the same envelope."""
+    if intent.created_at is not None:
+        occurred = intent.created_at
+        if occurred.tzinfo is None:
+            return occurred.replace(tzinfo=timezone.utc)
+        return occurred
+    return now or datetime.now(timezone.utc)
+
+
 def stage_invoice_whatsapp_intent_outbox_event(
     session: Session,
     *,
@@ -29,7 +43,9 @@ def stage_invoice_whatsapp_intent_outbox_event(
     subscription_id: int,
     now: datetime | None = None,
 ) -> UUID:
-    occurred = now or datetime.now(timezone.utc)
+    if intent.created_at is None:
+        session.refresh(intent, attribute_names=["created_at"])
+    occurred = _occurred_at_for_intent_outbox(intent, now=now)
     idempotency_key = intent.idempotency_key
     payload = build_invoice_whatsapp_intent_payload(
         intent_id=intent.id,
