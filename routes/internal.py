@@ -66,9 +66,8 @@ def cron_sync_expired_memberships(
     x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
 ) -> ExpiredMembershipCronResponse:
     """
-    Mark subscriptions past end_date as expired and queue ZKTeco access updates for
-    members who expired tonight or lack a valid plan and are not yet marked denied
-    on device (``members.device_access_enabled`` / Grp=2).
+    Expire overdue subscriptions, activate scheduled successors, then reconcile
+    biometric access (Grp=1/2) against effective membership for all mismatched members.
 
     Intended schedule: once daily (e.g. 00:30 IST / 19:00 UTC previous day).
     Auth: header ``X-Cron-Secret`` must match ``CRON_SECRET``.

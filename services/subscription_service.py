@@ -273,23 +273,44 @@ class SubscriptionService:
                 self.db.rollback()
                 raise
 
-        self._sync_device_access_for_members(affected_member_ids)
+        self.run_device_access_reconciliation(today=today, extra_member_ids=affected_member_ids)
+
+    def run_device_access_reconciliation(
+        self,
+        *,
+        today: date | None = None,
+        extra_member_ids: set[int] | None = None,
+    ) -> dict[str, int]:
+        """
+        Queue device USERINFO updates so Grp matches effective membership entitlement.
+
+        Uses full bidirectional mismatch detection (not only the nightly expiry member list).
+        """
+        business_today = today or membership_business_today()
+        member_ids = self.repo.list_member_ids_for_device_access_reconciliation(business_today)
+        if extra_member_ids:
+            member_ids |= extra_member_ids
+        disabled, still_enabled = self._sync_device_access_for_members(member_ids)
+        return {
+            "members_device_synced": len(member_ids),
+            "members_disabled_on_device": disabled,
+            "members_still_enabled_on_device": still_enabled,
+        }
 
     def run_nightly_expired_membership_sync(self) -> dict[str, int | str]:
         """
-        Intended for daily cron: flip overdue subscriptions and queue device updates
-        only for members who expired tonight or still need Grp=2 (see
-        ``device_access_enabled`` on members).
+        Intended for daily cron: expire overdue subscriptions, activate scheduled
+        successors, then run full membership↔device entitlement reconciliation.
         """
         today = membership_business_today()
         expired = self.repo.list_expired_subscriptions(today=today)
         subscriptions_marked_expired = len(expired)
         lifecycle = MembershipLifecycleService(self.db)
-        member_ids: set[int] = set()
+        lifecycle_affected: set[int] = set()
         for member_id in sorted({row.member_id for row in expired}):
             try:
                 lifecycle.lock_member_for_lifecycle(member_id)
-                member_ids.update(
+                lifecycle_affected.update(
                     self._sync_expired_subscriptions_for_member(
                         member_id,
                         today,
@@ -301,15 +322,15 @@ class SubscriptionService:
                 self.db.rollback()
                 raise
 
-        member_ids |= self.repo.list_member_ids_for_device_access_reconciliation(today)
-        disabled, still_enabled = self._sync_device_access_for_members(member_ids)
+        device_stats = self.run_device_access_reconciliation(
+            today=today,
+            extra_member_ids=lifecycle_affected,
+        )
 
         return {
             "run_date": today.isoformat(),
             "subscriptions_marked_expired": subscriptions_marked_expired,
-            "members_device_synced": len(member_ids),
-            "members_disabled_on_device": disabled,
-            "members_still_enabled_on_device": still_enabled,
+            **device_stats,
         }
 
     @staticmethod

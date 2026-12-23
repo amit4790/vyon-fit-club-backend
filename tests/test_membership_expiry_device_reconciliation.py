@@ -326,6 +326,194 @@ class TestMembershipBusinessDateTimezone:
         assert membership_business_today(moment=moment) == date(2026, 12, 23)
 
 
+def _old_and_scheduled_successor(
+    db: Session,
+    *,
+    member: Member,
+    plan: MembershipPlan,
+) -> tuple[MembershipSubscription, MembershipSubscription]:
+    predecessor = _active_sub(
+        member_id=member.id,
+        plan_id=plan.id,
+        start=date(2026, 11, 24),
+        end=date(2026, 12, 23),
+    )
+    successor = MembershipSubscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date(2026, 12, 24),
+        end_date=date(2027, 1, 23),
+        status=STATUS_SCHEDULED,
+        payment_status="paid",
+        base_price=1000,
+        tax_percent=18,
+        tax_amount=180,
+        total_amount=1180,
+        duration_value=1,
+        duration_unit="months",
+    )
+    db.add_all([predecessor, successor])
+    db.commit()
+    successor.resume_after_subscription_id = predecessor.id
+    db.commit()
+    db.refresh(predecessor)
+    db.refresh(successor)
+    return predecessor, successor
+
+
+class TestMandatoryRenewalSuccessorDeviceLifecycle:
+    """Acceptance: renewal/successor must retain or restore Group 1 through D and D+1."""
+
+    def test_dec_23_reconciliation_keeps_group_1_while_old_term_effective(self, db: Session, monkeypatch):
+        member, plan = _seed(db)
+        dec_23 = date(2026, 12, 23)
+        monkeypatch.setattr(
+            "services.subscription_service.membership_business_today",
+            lambda **_: dec_23,
+        )
+        _old_and_scheduled_successor(db, member=member, plan=plan)
+        member.device_access_enabled = False
+        member.device_access_grp = settings.device_access_group_denied
+        db.commit()
+
+        repo = SubscriptionRepository(db)
+        assert repo.member_has_active_membership(member.id, dec_23) is True
+        assert member.id in repo.list_member_ids_for_device_access_reconciliation(dec_23)
+
+        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
+        mock_push = MagicMock()
+        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
+            stats = SubscriptionService(db).run_device_access_reconciliation(today=dec_23)
+
+        assert stats["members_device_synced"] >= 1
+        mock_push.set_member_access_on_devices.assert_called_once_with(
+            member.id,
+            member.full_name,
+            enabled=True,
+        )
+
+    def test_dec_24_nightly_activates_successor_and_restores_group_1_from_group_2(
+        self, db: Session, monkeypatch
+    ):
+        member, plan = _seed(db)
+        dec_24 = date(2026, 12, 24)
+        monkeypatch.setattr(
+            "services.subscription_service.membership_business_today",
+            lambda **_: dec_24,
+        )
+        predecessor, successor = _old_and_scheduled_successor(db, member=member, plan=plan)
+        member.device_access_enabled = False
+        member.device_access_grp = settings.device_access_group_denied
+        db.commit()
+
+        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
+        mock_push = MagicMock()
+        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
+            result = SubscriptionService(db).run_nightly_expired_membership_sync()
+
+        db.refresh(predecessor)
+        db.refresh(successor)
+        assert predecessor.status == "expired"
+        assert successor.status == STATUS_ACTIVE
+        assert SubscriptionRepository(db).member_has_active_membership(member.id, dec_24) is True
+        assert result["subscriptions_marked_expired"] == 1
+        mock_push.set_member_access_on_devices.assert_called_with(
+            member.id,
+            member.full_name,
+            enabled=True,
+        )
+
+    def test_repeat_reconciliation_does_not_queue_duplicate_group_1(self, db: Session, monkeypatch):
+        member, plan = _seed(db)
+        dec_24 = date(2026, 12, 24)
+        monkeypatch.setattr(
+            "services.subscription_service.membership_business_today",
+            lambda **_: dec_24,
+        )
+        predecessor, successor = _old_and_scheduled_successor(db, member=member, plan=plan)
+        member.device_access_enabled = False
+        member.device_access_grp = settings.device_access_group_denied
+        db.commit()
+
+        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
+        mock_push = MagicMock()
+        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
+            SubscriptionService(db).run_nightly_expired_membership_sync()
+            assert mock_push.set_member_access_on_devices.call_count == 1
+
+            member.device_access_enabled = True
+            member.device_access_grp = settings.device_access_group_active
+            db.commit()
+
+            SubscriptionService(db).run_device_access_reconciliation(today=dec_24)
+
+        assert mock_push.set_member_access_on_devices.call_count == 1
+
+    def test_renew_assignment_dec_23_then_dec_24_device_lifecycle(self, db: Session, monkeypatch):
+        member, plan = _seed(db)
+        dec_22 = date(2026, 12, 22)
+        dec_23 = date(2026, 12, 23)
+        dec_24 = date(2026, 12, 24)
+
+        current = _active_sub(
+            member_id=member.id,
+            plan_id=plan.id,
+            start=date(2026, 11, 24),
+            end=date(2026, 12, 23),
+        )
+        db.add(current)
+        db.commit()
+
+        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
+        mock_push = MagicMock()
+
+        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
+            monkeypatch.setattr(
+                "services.subscription_service.membership_business_today",
+                lambda **_: dec_22,
+            )
+            renew, _ = SubscriptionService(db).assign_subscription(
+                member_id=member.id,
+                plan_id=plan.id,
+                start_date=dec_22,
+                assignment_intent=ASSIGNMENT_INTENT_RENEW,
+            )
+            db.refresh(current)
+            assert current.status == STATUS_ACTIVE
+            assert renew.status == STATUS_SCHEDULED
+            assert renew.start_date == dec_24
+
+            mock_push.reset_mock()
+            monkeypatch.setattr(
+                "services.subscription_service.membership_business_today",
+                lambda **_: dec_23,
+            )
+            member.device_access_enabled = False
+            member.device_access_grp = settings.device_access_group_denied
+            db.commit()
+            SubscriptionService(db).run_device_access_reconciliation(today=dec_23)
+            mock_push.set_member_access_on_devices.assert_called_once_with(
+                member.id,
+                member.full_name,
+                enabled=True,
+            )
+
+            mock_push.reset_mock()
+            monkeypatch.setattr(
+                "services.subscription_service.membership_business_today",
+                lambda **_: dec_24,
+            )
+            SubscriptionService(db).run_nightly_expired_membership_sync()
+            renew_row = db.get(MembershipSubscription, renew.id)
+            assert renew_row is not None
+            assert renew_row.status == STATUS_ACTIVE
+            mock_push.set_member_access_on_devices.assert_called_with(
+                member.id,
+                member.full_name,
+                enabled=True,
+            )
+
+
 class TestRepositoryReconciliationCandidates:
     def test_enable_candidates_include_false_with_active_plan(self, db: Session):
         member, plan = _seed(db)
@@ -344,4 +532,22 @@ class TestRepositoryReconciliationCandidates:
         repo = SubscriptionRepository(db)
         assert member.id in repo.list_member_ids_needing_device_enable(today)
         assert member.id not in repo.list_member_ids_needing_device_disable(today)
+        assert member.id in repo.list_member_ids_for_device_access_reconciliation(today)
+
+    def test_mismatch_when_entitled_but_grp_denied_while_flag_true(self, db: Session):
+        member, plan = _seed(db)
+        today = date.today()
+        db.add(
+            _active_sub(
+                member_id=member.id,
+                plan_id=plan.id,
+                start=today - timedelta(days=1),
+                end=today + timedelta(days=10),
+            )
+        )
+        member.device_access_enabled = True
+        member.device_access_grp = settings.device_access_group_denied
+        db.commit()
+
+        repo = SubscriptionRepository(db)
         assert member.id in repo.list_member_ids_for_device_access_reconciliation(today)

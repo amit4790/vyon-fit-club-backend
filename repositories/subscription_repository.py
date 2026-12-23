@@ -7,6 +7,7 @@ from datetime import date
 from sqlalchemy import Select, and_, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from core.config import settings
 from core.member_visibility import apply_member_visibility_to_statement
 from models import Member, MembershipPlan, MembershipSubscription
 
@@ -300,7 +301,29 @@ class SubscriptionRepository:
         return set(self.db.execute(statement).scalars().all())
 
     def list_member_ids_for_device_access_reconciliation(self, today: date) -> set[int]:
-        """Union of members whose stored device-access flag may disagree with entitlement."""
-        return self.list_member_ids_needing_device_disable(today) | self.list_member_ids_needing_device_enable(
-            today
+        """
+        Members whose persisted device-access fields disagree with membership entitlement.
+
+        Bidirectional: entitled → Group 1, not entitled → Group 2. Never skips a member
+        solely because ``device_access_enabled`` is already false (or true).
+        """
+        has_active = self._member_has_active_membership_exists(today)
+        grp_active = settings.device_access_group_active
+        grp_denied = settings.device_access_group_denied
+        matches_entitled_device = and_(
+            Member.device_access_enabled.is_(True),
+            Member.device_access_grp == grp_active,
         )
+        matches_denied_device = and_(
+            Member.device_access_enabled.is_(False),
+            Member.device_access_grp == grp_denied,
+        )
+        statement = select(Member.id).where(
+            Member.deleted_at.is_(None),
+            Member.status == "active",
+            or_(
+                and_(has_active, ~matches_entitled_device),
+                and_(~has_active, ~matches_denied_device),
+            ),
+        )
+        return set(self.db.execute(statement).scalars().all())
