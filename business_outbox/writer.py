@@ -41,13 +41,22 @@ class BusinessOutboxWriter:
         return row.event_id
 
 
+def _uuid_equal(left: UUID | None, right: UUID | None) -> bool:
+    return left == right
+
+
 def _envelope_matches_row(envelope: BusinessEventEnvelope, row: BusinessOutboxEvent) -> bool:
     return (
-        row.event_type == envelope.event_type.value
+        row.event_id == envelope.event_id
+        and row.event_type == envelope.event_type.value
         and row.organization_id == envelope.organization_id
         and row.schema_version == envelope.schema_version
         and row.business_system == envelope.business_system
         and row.aggregate_type == envelope.aggregate_type
         and row.aggregate_id == envelope.aggregate_id
+        and row.occurred_at == envelope.occurred_at
+        and row.organization_timezone == envelope.organization_timezone
+        and _uuid_equal(row.correlation_id, envelope.correlation_id)
+        and _uuid_equal(row.causation_id, envelope.causation_id)
         and row.payload == envelope.payload
     )
