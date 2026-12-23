@@ -38,6 +38,17 @@ Remaining differences:
 - **Not proven by SQLite:** cross-connection concurrent payment API requests.
 - **Optional:** `tests/test_w2_invoice_whatsapp_postgres_concurrency.py` exercises two Postgres sessions when `TEST_DATABASE_URL` is configured and `invoice_whatsapp_delivery_intents` exists. Not executed in agent workflows unless explicitly run locally/CI.
 
+## Welcome vs renewal classification
+
+`classify_membership_message_class` treats a subscription as **renewal** only when the member has genuinely **preceding** subscription history:
+
+1. **Queue ancestors** — walk `resume_after_subscription_id` backwards from the current row (lifecycle stack).
+2. **Other rows** — count only if they are not **queued successors** of the current row (transitive `resume_after` reaches current) and not **orphan future scheduled** renewals (`status=scheduled`, no `resume_after`, `start_date >= current.start_date`).
+
+`start_date` alone does not define order; stacked scheduled renewals linked to the anchor are successors, not priors.
+
+Tests: `tests/test_membership_message_classification.py`.
+
 ## Phase test obligations (W2–W7)
 
 | Phase | Required coverage |

@@ -127,6 +127,36 @@ def test_future_scheduled_successor_does_not_make_current_welcome_a_renewal(db: 
     )
 
 
+def test_orphan_future_scheduled_does_not_classify_active_as_renewal(db: Session) -> None:
+    """Legacy/unlinked scheduled row (no resume_after) must not count against the active term."""
+    plan = _plan(db)
+    member = _member(db, "9400000005")
+    current_end = _TODAY + timedelta(days=29)
+    current = _subscription(
+        db,
+        member_id=member.id,
+        plan_id=plan.id,
+        start=_TODAY,
+        end=current_end,
+        status=STATUS_ACTIVE,
+    )
+    future_start = current_end + timedelta(days=1)
+    _subscription(
+        db,
+        member_id=member.id,
+        plan_id=plan.id,
+        start=future_start,
+        end=future_start + timedelta(days=29),
+        status=STATUS_SCHEDULED,
+        resume_after=None,
+    )
+    db.commit()
+
+    assert (
+        classify_membership_message_class(db, member_id=member.id, subscription_id=current.id) == WELCOME
+    )
+
+
 def test_scheduled_renewal_on_anchor_is_renewal(db: Session) -> None:
     plan = _plan(db)
     member = _member(db, "9400000004")
