@@ -1,0 +1,5 @@
+OUTBOX_STATE_PENDING = "pending"
+OUTBOX_STATE_PROCESSING = "processing"
+OUTBOX_STATE_PROCESSED = "processed"
+OUTBOX_STATE_RETRY = "retry"
+OUTBOX_STATE_DEAD_LETTER = "dead_letter"
