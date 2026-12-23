@@ -836,7 +836,27 @@ class PushDeviceService:
             )
             return []
 
+        from core.push_device_registration import serials_eligible_for_member_access_command
         from models import Member
+
+        grp = (
+            settings.device_access_group_active
+            if enabled
+            else settings.device_access_group_denied
+        )
+        target_serials = serials_eligible_for_member_access_command(
+            self.db,
+            member_pin=member_id,
+            device_serials=serials,
+            access_grp=grp,
+        )
+        if not target_serials:
+            logger.info(
+                "Skipped member access queue — no eligible PUSH serials "
+                "(registration, pending USER, or in-flight Grp)",
+                extra={"member_id": member_id, "enabled": enabled, "access_grp": grp},
+            )
+            return []
 
         member_row = (
             self.db.query(Member).filter(Member.id == member_id).first()
@@ -848,7 +868,7 @@ class PushDeviceService:
         )
 
         commands: List[DeviceCommand] = []
-        for index, serial in enumerate(serials):
+        for index, serial in enumerate(target_serials):
             command_id = self._next_command_id(member_id=member_id, salt=index + 900)
             command_str = UserSyncCommand.build_member_access_userinfo_command(
                 command_id=command_id,
@@ -866,11 +886,6 @@ class PushDeviceService:
                     commit=False,
                 )
             )
-            grp = (
-                settings.device_access_group_active
-                if enabled
-                else settings.device_access_group_denied
-            )
             logger.info(
                 f"Queued member access {'enable' if enabled else 'disable'} "
                 f"for member {member_id} on {serial} (Grp={grp})",
@@ -883,9 +898,10 @@ class PushDeviceService:
                 },
             )
 
-        if member_row:
+        if member_row and commands:
             self._mark_member_sync_pending(member_row)
-        self._commit_and_mark(serials)
+        if commands:
+            self._commit_and_mark(target_serials)
         return commands
 
     def sync_trainer_to_devices(

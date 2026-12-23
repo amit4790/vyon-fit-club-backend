@@ -21,9 +21,9 @@ from core.membership_lifecycle import (
     STATUS_SCHEDULED,
 )
 from database import Base
-from models import Invoice, Member, MembershipPlan, MembershipSubscription
+from models import DeviceCommand, Invoice, Member, MembershipPlan, MembershipSubscription, PushDevice
+from models.device_command import CommandStatus
 from repositories.subscription_repository import SubscriptionRepository
-from core.device_member_sync import member_has_push_user_on_devices
 from services.membership_lifecycle_service import MembershipLifecycleService
 from services.subscription_service import SubscriptionService
 
@@ -34,7 +34,23 @@ _TABLES = [
     MembershipPlan.__table__,
     MembershipSubscription.__table__,
     Invoice.__table__,
+    PushDevice.__table__,
+    DeviceCommand.__table__,
 ]
+
+
+def _seed_push_registration(db: Session, member_id: int, serial: str = "TBS2254700504") -> None:
+    db.add(PushDevice(serial_number=serial, is_active=True))
+    db.add(
+        DeviceCommand(
+            command_id=f"reg-{member_id}",
+            device_serial=serial,
+            command=f"C:1:DATA USER PIN={member_id}\tName=x\tPri=0\tGroup=1",
+            status=CommandStatus.COMPLETED,
+            completed_at=datetime.now(timezone.utc),
+        )
+    )
+    db.commit()
 
 
 @pytest.fixture()
@@ -205,8 +221,8 @@ class TestFutureDatedNewAssignment:
         assert new_sub.status == STATUS_ACTIVE
 
 
-class TestBidirectionalDeviceReconciliation:
-    def test_nightly_restores_access_when_false_but_entitled(self, db: Session, monkeypatch):
+class TestMorningVsNightlyJobs:
+    def test_nightly_does_not_restore_when_false_but_entitled(self, db: Session, monkeypatch):
         member, plan = _seed(db)
         business_today = date(2026, 12, 24)
         monkeypatch.setattr(
@@ -251,7 +267,48 @@ class TestBidirectionalDeviceReconciliation:
         db.refresh(successor)
         assert predecessor.status == "expired"
         assert successor.status == STATUS_ACTIVE
-        assert result["members_device_synced"] >= 1
+        for call in mock_push.set_member_access_on_devices.call_args_list:
+            assert call.kwargs.get("enabled") is not True
+
+    def test_morning_restores_access_when_false_but_entitled(self, db: Session, monkeypatch):
+        member, plan = _seed(db)
+        business_today = date(2026, 12, 24)
+        monkeypatch.setattr(
+            "services.subscription_service.membership_business_today",
+            lambda **_: business_today,
+        )
+        predecessor = _active_sub(
+            member_id=member.id,
+            plan_id=plan.id,
+            start=date(2026, 11, 24),
+            end=date(2026, 12, 23),
+        )
+        predecessor.status = "expired"
+        successor = MembershipSubscription(
+            member_id=member.id,
+            plan_id=plan.id,
+            start_date=date(2026, 12, 24),
+            end_date=date(2027, 1, 23),
+            status=STATUS_ACTIVE,
+            payment_status="paid",
+            base_price=1000,
+            tax_percent=18,
+            tax_amount=180,
+            total_amount=1180,
+            duration_value=1,
+            duration_unit="months",
+        )
+        db.add_all([predecessor, successor])
+        member.device_access_enabled = False
+        member.device_access_grp = settings.device_access_group_denied
+        db.commit()
+        _seed_push_registration(db, member.id)
+
+        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
+        mock_push = MagicMock()
+        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
+            SubscriptionService(db).run_morning_device_access_reactivation()
+
         mock_push.set_member_access_on_devices.assert_called_with(
             member.id,
             member.full_name,
@@ -380,21 +437,21 @@ class TestMandatoryRenewalSuccessorDeviceLifecycle:
 
         repo = SubscriptionRepository(db)
         assert repo.member_has_active_membership(member.id, dec_23) is True
-        assert member.id in repo.list_member_ids_for_device_access_reconciliation(dec_23)
+        assert member.id in repo.list_member_ids_deactivated_with_effective_membership(dec_23)
+        _seed_push_registration(db, member.id)
 
         monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
         mock_push = MagicMock()
         with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
-            stats = SubscriptionService(db).run_device_access_reconciliation(today=dec_23)
+            SubscriptionService(db).run_morning_device_access_reactivation()
 
-        assert stats["members_device_synced"] >= 1
         mock_push.set_member_access_on_devices.assert_called_once_with(
             member.id,
             member.full_name,
             enabled=True,
         )
 
-    def test_dec_24_nightly_activates_successor_and_restores_group_1_from_group_2(
+    def test_dec_24_nightly_activates_successor_without_group_1(
         self, db: Session, monkeypatch
     ):
         member, plan = _seed(db)
@@ -419,13 +476,36 @@ class TestMandatoryRenewalSuccessorDeviceLifecycle:
         assert successor.status == STATUS_ACTIVE
         assert SubscriptionRepository(db).member_has_active_membership(member.id, dec_24) is True
         assert result["subscriptions_marked_expired"] == 1
+        for call in mock_push.set_member_access_on_devices.call_args_list:
+            assert call.kwargs.get("enabled") is not True
+
+    def test_dec_24_morning_restores_group_1_from_group_2(self, db: Session, monkeypatch):
+        member, plan = _seed(db)
+        dec_24 = date(2026, 12, 24)
+        monkeypatch.setattr(
+            "services.subscription_service.membership_business_today",
+            lambda **_: dec_24,
+        )
+        predecessor, successor = _old_and_scheduled_successor(db, member=member, plan=plan)
+        predecessor.status = "expired"
+        successor.status = STATUS_ACTIVE
+        member.device_access_enabled = False
+        member.device_access_grp = settings.device_access_group_denied
+        db.commit()
+        _seed_push_registration(db, member.id)
+
+        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
+        mock_push = MagicMock()
+        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
+            SubscriptionService(db).run_morning_device_access_reactivation()
+
         mock_push.set_member_access_on_devices.assert_called_with(
             member.id,
             member.full_name,
             enabled=True,
         )
 
-    def test_repeat_reconciliation_does_not_queue_duplicate_group_1(self, db: Session, monkeypatch):
+    def test_repeat_morning_does_not_queue_duplicate_group_1(self, db: Session, monkeypatch):
         member, plan = _seed(db)
         dec_24 = date(2026, 12, 24)
         monkeypatch.setattr(
@@ -439,15 +519,16 @@ class TestMandatoryRenewalSuccessorDeviceLifecycle:
 
         monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
         mock_push = MagicMock()
+        _seed_push_registration(db, member.id)
         with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
-            SubscriptionService(db).run_nightly_expired_membership_sync()
+            SubscriptionService(db).run_morning_device_access_reactivation()
             assert mock_push.set_member_access_on_devices.call_count == 1
 
             member.device_access_enabled = True
             member.device_access_grp = settings.device_access_group_active
             db.commit()
 
-            SubscriptionService(db).run_device_access_reconciliation(today=dec_24)
+            SubscriptionService(db).run_morning_device_access_reactivation()
 
         assert mock_push.set_member_access_on_devices.call_count == 1
 
@@ -493,7 +574,8 @@ class TestMandatoryRenewalSuccessorDeviceLifecycle:
             member.device_access_enabled = False
             member.device_access_grp = settings.device_access_group_denied
             db.commit()
-            SubscriptionService(db).run_device_access_reconciliation(today=dec_23)
+            _seed_push_registration(db, member.id)
+            SubscriptionService(db).run_morning_device_access_reactivation()
             mock_push.set_member_access_on_devices.assert_called_once_with(
                 member.id,
                 member.full_name,
@@ -509,6 +591,11 @@ class TestMandatoryRenewalSuccessorDeviceLifecycle:
             renew_row = db.get(MembershipSubscription, renew.id)
             assert renew_row is not None
             assert renew_row.status == STATUS_ACTIVE
+            for call in mock_push.set_member_access_on_devices.call_args_list:
+                assert call.kwargs.get("enabled") is not True
+
+            mock_push.reset_mock()
+            SubscriptionService(db).run_morning_device_access_reactivation()
             mock_push.set_member_access_on_devices.assert_called_with(
                 member.id,
                 member.full_name,
@@ -564,59 +651,21 @@ class TestDeviceAccessEntitlementMatching:
 
 
 class TestPushUserRegistrationGuard:
-    def test_unlinked_member_skips_userinfo_command(self, db: Session, monkeypatch):
-        member, plan = _seed(db)
-        member.device_sync_status = "unlinked"
-        member.device_access_enabled = False
-        member.device_access_grp = None
-        db.add(
-            _active_sub(
-                member_id=member.id,
-                plan_id=plan.id,
-                start=date.today() - timedelta(days=1),
-                end=date.today() + timedelta(days=10),
-            )
-        )
+    def test_without_data_user_registration_skips_queue(self, db: Session):
+        member, _ = _seed(db)
+        db.add(PushDevice(serial_number="TBS2254700504", is_active=True))
         db.commit()
-        assert member_has_push_user_on_devices(member) is False
+        from services.push_device_service import PushDeviceService
 
-        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
-        mock_push = MagicMock()
-        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
-            SubscriptionService(db)._sync_device_access_for_members({member.id})
-
-        mock_push.set_member_access_on_devices.assert_not_called()
-
-    def test_synced_member_unknown_grp_queues_reconciliation(self, db: Session, monkeypatch):
-        member, plan = _seed(db)
-        member.device_sync_status = "synced"
-        member.device_access_enabled = True
-        member.device_access_grp = None
-        db.add(
-            _active_sub(
-                member_id=member.id,
-                plan_id=plan.id,
-                start=date.today() - timedelta(days=1),
-                end=date.today() + timedelta(days=10),
+        assert (
+            PushDeviceService(db).set_member_access_on_devices(
+                member.id, member.full_name, enabled=True
             )
-        )
-        db.commit()
-        assert member_has_push_user_on_devices(member) is True
-
-        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
-        mock_push = MagicMock()
-        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
-            SubscriptionService(db)._sync_device_access_for_members({member.id})
-
-        mock_push.set_member_access_on_devices.assert_called_once_with(
-            member.id,
-            member.full_name,
-            enabled=True,
+            == []
         )
 
     def test_idempotent_after_ack_updates_both_fields(self, db: Session, monkeypatch):
         member, plan = _seed(db)
-        member.device_sync_status = "synced"
         member.device_access_enabled = True
         member.device_access_grp = None
         db.add(
@@ -628,17 +677,24 @@ class TestPushUserRegistrationGuard:
             )
         )
         db.commit()
+        _seed_push_registration(db, member.id)
 
         monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
         mock_push = MagicMock()
         with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
-            SubscriptionService(db)._sync_device_access_for_members({member.id})
+            SubscriptionService(db)._sync_device_access_for_members(
+                {member.id},
+                direction="reactivate_only",
+            )
             assert mock_push.set_member_access_on_devices.call_count == 1
 
             member.device_access_grp = settings.device_access_group_active
             db.commit()
 
-            SubscriptionService(db)._sync_device_access_for_members({member.id})
+            SubscriptionService(db)._sync_device_access_for_members(
+                {member.id},
+                direction="reactivate_only",
+            )
 
         assert mock_push.set_member_access_on_devices.call_count == 1
 

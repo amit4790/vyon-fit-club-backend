@@ -300,6 +300,30 @@ class SubscriptionRepository:
         )
         return set(self.db.execute(statement).scalars().all())
 
+    def list_member_ids_deactivated_with_effective_membership(self, today: date) -> list[int]:
+        """
+        Active members entitled today whose persisted device-access is not Group 1.
+
+        Used by the morning reactivation job (recovery sweep).
+        """
+        has_active = self._member_has_active_membership_exists(today)
+        grp_active = settings.device_access_group_active
+        matches_entitled_device = and_(
+            Member.device_access_enabled.is_(True),
+            Member.device_access_grp == grp_active,
+        )
+        statement = (
+            select(Member.id)
+            .where(
+                Member.deleted_at.is_(None),
+                Member.status == "active",
+                has_active,
+                ~matches_entitled_device,
+            )
+            .order_by(Member.id.asc())
+        )
+        return list(self.db.execute(statement).scalars().all())
+
     def list_member_ids_for_device_access_reconciliation(self, today: date) -> set[int]:
         """
         Members whose persisted device-access fields disagree with membership entitlement.

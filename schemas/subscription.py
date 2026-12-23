@@ -174,3 +174,12 @@ class ExpiredMembershipCronResponse(BaseModel):
     members_device_synced: int
     members_disabled_on_device: int
     members_still_enabled_on_device: int
+
+
+class MorningDeviceAccessCronResponse(BaseModel):
+    message: str
+    run_date: str
+    members_candidates: int
+    members_device_synced: int
+    members_disabled_on_device: int
+    members_still_enabled_on_device: int

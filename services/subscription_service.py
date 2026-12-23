@@ -11,12 +11,12 @@ from calendar import monthrange
 from dataclasses import asdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import Literal
 from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy.orm import Session
 
 from core.config import settings
-from core.device_member_sync import member_has_push_user_on_devices
 from core.membership_business_date import membership_business_today
 from core.membership_lifecycle import (
     ASSIGNMENT_INTENT_CONVERSION,
@@ -274,34 +274,59 @@ class SubscriptionService:
                 self.db.rollback()
                 raise
 
-        self.run_device_access_reconciliation(today=today, extra_member_ids=affected_member_ids)
+        self.run_nightly_device_deactivation(today=today, extra_member_ids=affected_member_ids)
 
-    def run_device_access_reconciliation(
+    def run_nightly_device_deactivation(
         self,
         *,
         today: date | None = None,
         extra_member_ids: set[int] | None = None,
     ) -> dict[str, int]:
         """
-        Queue device USERINFO updates so Grp matches effective membership entitlement.
-
-        Uses full bidirectional mismatch detection (not only the nightly expiry member list).
+        Queue Group 2 for members without effective membership (nightly deactivation only).
         """
         business_today = today or membership_business_today()
-        member_ids = self.repo.list_member_ids_for_device_access_reconciliation(business_today)
+        member_ids = self.repo.list_member_ids_needing_device_disable(business_today)
         if extra_member_ids:
-            member_ids |= extra_member_ids
-        disabled, still_enabled = self._sync_device_access_for_members(member_ids)
+            for member_id in extra_member_ids:
+                if not self.repo.member_has_active_membership(member_id, business_today):
+                    member_ids.add(member_id)
+        disabled, still_enabled = self._sync_device_access_for_members(
+            member_ids,
+            direction="deactivate_only",
+            today=business_today,
+        )
         return {
             "members_device_synced": len(member_ids),
             "members_disabled_on_device": disabled,
             "members_still_enabled_on_device": still_enabled,
         }
 
+    def run_morning_device_access_reactivation(self) -> dict[str, int | str]:
+        """
+        Morning recovery (7:00 Asia/Kolkata): reactivate Group 1 for entitled members
+        currently marked deactivated on device.
+        """
+        today = membership_business_today()
+        member_ids = self.repo.list_member_ids_deactivated_with_effective_membership(today)
+        member_id_set = set(member_ids)
+        disabled, still_enabled = self._sync_device_access_for_members(
+            member_id_set,
+            direction="reactivate_only",
+            today=today,
+        )
+        return {
+            "run_date": today.isoformat(),
+            "members_candidates": len(member_ids),
+            "members_device_synced": len(member_id_set),
+            "members_disabled_on_device": disabled,
+            "members_still_enabled_on_device": still_enabled,
+        }
+
     def run_nightly_expired_membership_sync(self) -> dict[str, int | str]:
         """
-        Intended for daily cron: expire overdue subscriptions, activate scheduled
-        successors, then run full membership↔device entitlement reconciliation.
+        Nightly cron: expire overdue subscriptions, activate scheduled successors,
+        then deactivate device access (Group 2 only).
         """
         today = membership_business_today()
         expired = self.repo.list_expired_subscriptions(today=today)
@@ -323,7 +348,7 @@ class SubscriptionService:
                 self.db.rollback()
                 raise
 
-        device_stats = self.run_device_access_reconciliation(
+        device_stats = self.run_nightly_device_deactivation(
             today=today,
             extra_member_ids=lifecycle_affected,
         )
@@ -346,8 +371,14 @@ class SubscriptionService:
             return False
         return member.device_access_enabled == enabled and member.device_access_grp == expected_grp
 
-    def _sync_device_access_for_members(self, member_ids: set[int]) -> tuple[int, int]:
-        """Queue Grp=1/2 USERINFO updates (Pri=0) so device access matches membership."""
+    def _sync_device_access_for_members(
+        self,
+        member_ids: set[int],
+        *,
+        direction: Literal["deactivate_only", "reactivate_only", "match_entitlement"] = "match_entitlement",
+        today: date | None = None,
+    ) -> tuple[int, int]:
+        """Queue Grp USERINFO updates subject to ``direction`` and PUSH registration guards."""
         disabled = 0
         still_enabled = 0
         if not member_ids or not settings.device_push_enabled:
@@ -355,15 +386,26 @@ class SubscriptionService:
 
         from services.push_device_service import PushDeviceService
 
-        today = membership_business_today()
+        business_today = today or membership_business_today()
         push = PushDeviceService(self.db)
         for member_id in member_ids:
             member = self.repo.get_member_by_id(member_id)
             if not member:
                 continue
-            if not member_has_push_user_on_devices(member):
-                continue
-            enabled = self.repo.member_has_active_membership(member_id, today)
+            entitled = self.repo.member_has_active_membership(member_id, business_today)
+            if direction == "deactivate_only":
+                if entitled:
+                    still_enabled += 1
+                    continue
+                enabled = False
+            elif direction == "reactivate_only":
+                if not entitled:
+                    disabled += 1
+                    continue
+                enabled = True
+            else:
+                enabled = entitled
+
             if self._member_device_access_matches_entitlement(member, enabled=enabled):
                 if enabled:
                     still_enabled += 1
