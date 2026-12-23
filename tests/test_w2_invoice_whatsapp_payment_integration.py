@@ -16,7 +16,14 @@ from core.config import settings
 from core.membership_lifecycle import ASSIGNMENT_INTENT_NEW, ASSIGNMENT_INTENT_RENEW
 from core.roles import UserRole
 from database import Base, get_db
-from models import Invoice, InvoiceWhatsappDeliveryIntent, Member, MembershipPlan, MembershipSubscription
+from models import (
+    BusinessOutboxEvent,
+    Invoice,
+    InvoiceWhatsappDeliveryIntent,
+    Member,
+    MembershipPlan,
+    MembershipSubscription,
+)
 from schemas.auth import UserInfo
 from services.auth_service import AuthService
 from services.subscription_service import SubscriptionService
@@ -29,6 +36,7 @@ _TABLES = [
     MembershipSubscription.__table__,
     Invoice.__table__,
     InvoiceWhatsappDeliveryIntent.__table__,
+    BusinessOutboxEvent.__table__,
 ]
 
 

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from models.invoice_whatsapp_delivery_intent import InvoiceWhatsappDeliveryIntent
+from services.invoice_whatsapp_outbox_service import stage_invoice_whatsapp_intent_outbox_event
 from services.membership_message_classification import (
     MembershipMessageClassificationError,
     classify_membership_message_class,
@@ -89,6 +90,22 @@ def _recover_intent_after_duplicate(
     return candidate
 
 
+def _finalize_staged_intent(
+    session: Session,
+    intent: InvoiceWhatsappDeliveryIntent,
+    *,
+    subscription_id: int,
+    now: datetime | None,
+) -> InvoiceWhatsappDeliveryIntent:
+    stage_invoice_whatsapp_intent_outbox_event(
+        session,
+        intent=intent,
+        subscription_id=subscription_id,
+        now=now,
+    )
+    return intent
+
+
 def resolve_trusted_organization_id() -> UUID:
     raw = (settings.gms_vyon_organization_id or "").strip()
     if not raw:
@@ -123,7 +140,9 @@ def stage_invoice_whatsapp_delivery_intent(
         if existing is not None:
             if existing.invoice_id != invoice_id or existing.idempotency_key != idempotency_key:
                 raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
-            return existing
+            return _finalize_staged_intent(
+                session, existing, subscription_id=subscription_id, now=now
+            )
 
         try:
             membership_message_class = classify_membership_message_class(
@@ -150,9 +169,12 @@ def stage_invoice_whatsapp_delivery_intent(
         except IntegrityError as exc:
             if not _integrity_error_is_recoverable_intent_duplicate(exc):
                 raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_persist_failed") from exc
-            return _recover_intent_after_duplicate(
+            recovered = _recover_intent_after_duplicate(
                 session,
                 invoice_id=invoice_id,
                 idempotency_key=idempotency_key,
             )
-        return row
+            return _finalize_staged_intent(
+                session, recovered, subscription_id=subscription_id, now=now
+            )
+        return _finalize_staged_intent(session, row, subscription_id=subscription_id, now=now)
