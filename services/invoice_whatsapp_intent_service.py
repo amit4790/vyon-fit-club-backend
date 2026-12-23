@@ -121,6 +121,8 @@ def stage_invoice_whatsapp_delivery_intent(
     with session.no_autoflush:
         existing = _existing_intent_for_invoice(session, invoice_id)
         if existing is not None:
+            if existing.invoice_id != invoice_id or existing.idempotency_key != idempotency_key:
+                raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
             return existing
 
         try:

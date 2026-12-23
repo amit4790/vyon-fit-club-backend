@@ -337,6 +337,32 @@ def test_unrelated_integrity_error_is_not_treated_as_idempotent_duplicate(w2_db:
         )
 
 
+def test_existing_intent_wrong_idempotency_key_raises_association_mismatch(w2_db: Session) -> None:
+    plan, member = _plan(w2_db), _member(w2_db, "9100000025")
+    sub, _ = _subscription(w2_db, member, plan)
+    invoice = w2_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
+    w2_db.add(
+        InvoiceWhatsappDeliveryIntent(
+            organization_id=UUID(_ORG_UUID),
+            invoice_id=invoice.id,
+            member_id=member.id,
+            idempotency_key="vyon:invoice:corrupt",
+            state=INTENT_STATE_PENDING,
+            dispatch_date_ist=date.today(),
+            membership_message_class=WELCOME,
+        )
+    )
+    w2_db.commit()
+    with pytest.raises(InvoiceWhatsappIntentError, match="association_mismatch"):
+        stage_invoice_whatsapp_delivery_intent(
+            w2_db,
+            invoice_id=invoice.id,
+            member_id=member.id,
+            subscription_id=sub.id,
+            send_invoice_on_whatsapp=True,
+        )
+
+
 def test_existing_sent_intent_not_reset_on_repeat_staging(w2_db: Session) -> None:
     plan, member = _plan(w2_db), _member(w2_db, "9100000022")
     sub, _ = _subscription(w2_db, member, plan)
