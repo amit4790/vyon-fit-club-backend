@@ -17,21 +17,30 @@ class InvoiceWhatsappIntentPayloadError(ValueError):
     pass
 
 
+def _strict_json_int(field: str, raw: Any) -> int:
+    """Accept only JSON-style integers (Python ``int``, not bool/float/str)."""
+    if raw is None:
+        raise InvoiceWhatsappIntentPayloadError(f"{field}_invalid")
+    if isinstance(raw, bool):
+        raise InvoiceWhatsappIntentPayloadError(f"{field}_invalid")
+    if isinstance(raw, float):
+        raise InvoiceWhatsappIntentPayloadError(f"{field}_invalid")
+    if isinstance(raw, str):
+        raise InvoiceWhatsappIntentPayloadError(f"{field}_invalid")
+    if not isinstance(raw, int):
+        raise InvoiceWhatsappIntentPayloadError(f"{field}_invalid")
+    return raw
+
+
 def _positive_int(field: str, raw: Any) -> int:
-    try:
-        value = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise InvoiceWhatsappIntentPayloadError(f"{field}_invalid") from exc
+    value = _strict_json_int(field, raw)
     if value <= 0:
         raise InvoiceWhatsappIntentPayloadError(f"{field}_must_be_positive")
     return value
 
 
 def _schema_version(raw: Any) -> int:
-    try:
-        version = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise InvoiceWhatsappIntentPayloadError("schema_version_invalid") from exc
+    version = _strict_json_int("schema_version", raw)
     if version != PAYLOAD_SCHEMA_VERSION:
         raise InvoiceWhatsappIntentPayloadError("unsupported_payload_schema_version")
     return version

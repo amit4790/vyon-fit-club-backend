@@ -1,14 +1,17 @@
 """W3 hardening — Vyon intent/outbox idempotency, conflicts, and payload parity."""
 
-pytest_plugins = ["tests.test_w3_vyon_outbox_staging"]
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy.orm import Session
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from core.config import settings
+from database import Base
 
 from business_outbox.envelope import BusinessEventEnvelope, SCHEMA_VERSION
 from business_outbox.event_types import BusinessEventType
@@ -19,13 +22,30 @@ from business_outbox.invoice_whatsapp_intent_payload import (
 from business_outbox.writer import BusinessOutboxConflictError, BusinessOutboxWriter
 from models.business_outbox_event import BusinessOutboxEvent
 from models.invoice_whatsapp_delivery_intent import InvoiceWhatsappDeliveryIntent
+from models import Invoice, Member, MembershipPlan, MembershipSubscription
 from services.invoice_whatsapp_intent_service import (
     InvoiceWhatsappIntentError,
     invoice_whatsapp_idempotency_key,
     stage_invoice_whatsapp_delivery_intent,
 )
 from services.invoice_whatsapp_outbox_service import outbox_event_id_for_idempotency_key
-from tests.test_w3_vyon_outbox_staging import _ORG, _seed_invoice
+from tests.test_w3_vyon_outbox_staging import _ORG, _TABLES, _seed_invoice
+
+
+@pytest.fixture()
+def w3_db(monkeypatch: pytest.MonkeyPatch) -> Session:
+    monkeypatch.setattr(settings, "gms_vyon_organization_id", _ORG)
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine, tables=_TABLES)
+    session = sessionmaker(bind=engine)()
+    try:
+        yield session
+    finally:
+        session.close()
 
 
 @pytest.fixture()

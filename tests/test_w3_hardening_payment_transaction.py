@@ -103,7 +103,7 @@ def test_capture_whatsapp_enabled_stages_intent_and_outbox(client: TestClient, p
     assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 1
 
 
-def test_failed_capture_after_staging_rolls_back_intent_and_outbox(
+def test_failed_capture_after_pdf_rolls_back_before_staging(
     monkeypatch: pytest.MonkeyPatch,
     client: TestClient,
     payment_db: Session,
@@ -114,6 +114,36 @@ def test_failed_capture_after_staging_rolls_back_intent_and_outbox(
         raise RuntimeError("pdf_failed")
 
     monkeypatch.setattr("services.invoice_service.InvoicePdfService.render_invoice_pdf", boom)
+    res = client.post(
+        f"/api/admin/subscriptions/{sub.id}/payment",
+        json=_payment_body(send_invoice_on_whatsapp=True),
+        headers=_auth_headers(),
+    )
+    assert res.status_code == 500
+    assert payment_db.scalar(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)) == 0
+    assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 0
+
+
+def test_failed_capture_after_staging_rolls_back_intent_and_outbox(
+    monkeypatch: pytest.MonkeyPatch,
+    client: TestClient,
+    payment_db: Session,
+) -> None:
+    """Failure after intent/outbox staging but before commit must roll back both rows."""
+    sub, _ = _assign_sub(payment_db)
+    import services.invoice_service as invoice_service_module
+
+    real_stage = invoice_service_module.stage_invoice_whatsapp_delivery_intent
+
+    def stage_then_fail(db, **kwargs):  # noqa: ANN001
+        real_stage(db, **kwargs)
+        raise RuntimeError("post_stage_before_commit")
+
+    monkeypatch.setattr(
+        invoice_service_module,
+        "stage_invoice_whatsapp_delivery_intent",
+        stage_then_fail,
+    )
     res = client.post(
         f"/api/admin/subscriptions/{sub.id}/payment",
         json=_payment_body(send_invoice_on_whatsapp=True),
