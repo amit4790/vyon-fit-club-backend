@@ -11,6 +11,10 @@ from business_outbox.states import OUTBOX_STATE_PENDING
 from models.business_outbox_event import BusinessOutboxEvent, UQ_VYON_BUSINESS_OUTBOX_EVENT_ID
 
 
+class BusinessOutboxConflictError(Exception):
+    """Deterministic event_id already exists with different envelope content."""
+
+
 class BusinessOutboxWriter:
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -31,5 +35,19 @@ class BusinessOutboxWriter:
             ).scalar_one_or_none()
             if existing is None:
                 raise
+            if not _envelope_matches_row(envelope, existing):
+                raise BusinessOutboxConflictError("outbox_event_id_conflict")
             return existing.event_id
         return row.event_id
+
+
+def _envelope_matches_row(envelope: BusinessEventEnvelope, row: BusinessOutboxEvent) -> bool:
+    return (
+        row.event_type == envelope.event_type.value
+        and row.organization_id == envelope.organization_id
+        and row.schema_version == envelope.schema_version
+        and row.business_system == envelope.business_system
+        and row.aggregate_type == envelope.aggregate_type
+        and row.aggregate_id == envelope.aggregate_id
+        and row.payload == envelope.payload
+    )

@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from core.config import settings
+from models.invoice import Invoice
 from models.invoice_whatsapp_delivery_intent import InvoiceWhatsappDeliveryIntent
 from services.invoice_whatsapp_outbox_service import stage_invoice_whatsapp_intent_outbox_event
 from services.membership_message_classification import (
@@ -90,6 +91,34 @@ def _recover_intent_after_duplicate(
     return candidate
 
 
+def _load_invoice_or_error(session: Session, invoice_id: int) -> Invoice:
+    invoice = session.get(Invoice, invoice_id)
+    if invoice is None:
+        raise InvoiceWhatsappIntentError("invoice_not_found_for_intent")
+    return invoice
+
+
+def _validate_payment_context(
+    session: Session,
+    *,
+    invoice_id: int,
+    member_id: int,
+    organization_id: UUID,
+    subscription_id: int,
+    intent: InvoiceWhatsappDeliveryIntent,
+) -> int:
+    if intent.invoice_id != invoice_id or intent.idempotency_key != invoice_whatsapp_idempotency_key(invoice_id):
+        raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
+    if intent.member_id != member_id or intent.organization_id != organization_id:
+        raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
+    invoice = _load_invoice_or_error(session, invoice_id)
+    if invoice.member_id != member_id:
+        raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
+    if invoice.subscription_id != subscription_id:
+        raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_subscription_mismatch")
+    return invoice.subscription_id
+
+
 def _finalize_staged_intent(
     session: Session,
     intent: InvoiceWhatsappDeliveryIntent,
@@ -97,10 +126,11 @@ def _finalize_staged_intent(
     subscription_id: int,
     now: datetime | None,
 ) -> InvoiceWhatsappDeliveryIntent:
+    authoritative_subscription_id = subscription_id
     stage_invoice_whatsapp_intent_outbox_event(
         session,
         intent=intent,
-        subscription_id=subscription_id,
+        subscription_id=authoritative_subscription_id,
         now=now,
     )
     return intent
@@ -138,11 +168,21 @@ def stage_invoice_whatsapp_delivery_intent(
     with session.no_autoflush:
         existing = _existing_intent_for_invoice(session, invoice_id)
         if existing is not None:
-            if existing.invoice_id != invoice_id or existing.idempotency_key != idempotency_key:
-                raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
+            subscription_id = _validate_payment_context(
+                session,
+                invoice_id=invoice_id,
+                member_id=member_id,
+                organization_id=organization_id,
+                subscription_id=subscription_id,
+                intent=existing,
+            )
             return _finalize_staged_intent(
                 session, existing, subscription_id=subscription_id, now=now
             )
+
+        invoice = _load_invoice_or_error(session, invoice_id)
+        if invoice.member_id != member_id or invoice.subscription_id != subscription_id:
+            raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
 
         try:
             membership_message_class = classify_membership_message_class(
@@ -173,6 +213,14 @@ def stage_invoice_whatsapp_delivery_intent(
                 session,
                 invoice_id=invoice_id,
                 idempotency_key=idempotency_key,
+            )
+            subscription_id = _validate_payment_context(
+                session,
+                invoice_id=invoice_id,
+                member_id=member_id,
+                organization_id=organization_id,
+                subscription_id=subscription_id,
+                intent=recovered,
             )
             return _finalize_staged_intent(
                 session, recovered, subscription_id=subscription_id, now=now
