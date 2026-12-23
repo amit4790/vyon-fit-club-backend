@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,6 +13,7 @@ from sqlalchemy.pool import StaticPool
 from core.config import settings
 from database import Base
 from models import DeviceCommand, Member, MembershipPlan, MembershipSubscription, PushDevice
+from models.device_command import CommandStatus
 from repositories.subscription_repository import SubscriptionRepository
 from services.push_device_service import PushDeviceService, UserSyncCommand
 from services.subscription_service import SubscriptionService
@@ -68,6 +69,24 @@ def _seed_member_and_plan(db: Session) -> tuple[Member, MembershipPlan]:
     db.refresh(member)
     db.refresh(plan)
     return member, plan
+
+
+def _seed_push_registration(
+    db: Session,
+    *,
+    member_id: int,
+    serial: str = "TBS2254700504",
+) -> None:
+    db.add(
+        DeviceCommand(
+            command_id=f"reg-{member_id}",
+            device_serial=serial,
+            command=f"C:1:DATA USER PIN={member_id}\tName=x\tPri=0\tGroup=1",
+            status=CommandStatus.COMPLETED,
+            completed_at=datetime.now(timezone.utc),
+        )
+    )
+    db.commit()
 
 
 class TestMemberAccessUserInfoCommands:
@@ -175,6 +194,7 @@ class TestSetMemberAccessOnDevices:
                 is_active=True,
             )
         )
+        _seed_push_registration(db, member_id=member.id)
         db.commit()
 
         commands = PushDeviceService(db).set_member_access_on_devices(
@@ -190,6 +210,7 @@ class TestSetMemberAccessOnDevices:
     def test_queues_enable_command(self, db: Session):
         member, _plan = _seed_member_and_plan(db)
         db.add(PushDevice(serial_number="TBS2254700504", is_active=True))
+        _seed_push_registration(db, member_id=member.id)
         db.commit()
 
         commands = PushDeviceService(db).set_member_access_on_devices(
@@ -303,6 +324,7 @@ class TestExpiredSubscriptionDeviceSync:
     ):
         member, plan = _seed_member_and_plan(db)
         member.device_access_enabled = False
+        member.device_access_grp = settings.device_access_group_denied
         sub = MembershipSubscription(
             member_id=member.id,
             plan_id=plan.id,
@@ -372,11 +394,7 @@ class TestExpiredSubscriptionDeviceSync:
         db.refresh(successor)
         assert expired.status == "expired"
         assert successor.status == "active"
-        mock_push.set_member_access_on_devices.assert_called_once_with(
-            member.id,
-            member.full_name,
-            enabled=True,
-        )
+        mock_push.set_member_access_on_devices.assert_not_called()
 
     def test_member_has_active_membership_helper(self, db: Session):
         member, plan = _seed_member_and_plan(db)

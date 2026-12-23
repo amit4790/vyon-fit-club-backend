@@ -42,6 +42,8 @@ def _plan(db: Session) -> MembershipPlan:
         duration_label="1 Month",
         base_price=1000,
         tax_percent=18,
+        total_price=1180,
+        price=1180,
         is_active=True,
     )
     db.add(plan)

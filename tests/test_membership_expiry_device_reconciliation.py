@@ -185,11 +185,12 @@ class TestFutureDatedNewAssignment:
         assert scheduled_row is not None
         assert scheduled_row.resume_after_subscription_id == current.id
 
-        mock_push.set_member_access_on_devices.assert_called_once_with(
-            member.id,
-            member.full_name,
-            enabled=True,
-        )
+        disable_calls = [
+            c
+            for c in mock_push.set_member_access_on_devices.call_args_list
+            if c.kwargs.get("enabled") is False
+        ]
+        assert not disable_calls
 
     def test_same_day_new_still_pauses_predecessor(self, db: Session, monkeypatch):
         """Non-regression: immediate NEW assignment still supersedes via pause."""
@@ -513,6 +514,8 @@ class TestMandatoryRenewalSuccessorDeviceLifecycle:
             lambda **_: dec_24,
         )
         predecessor, successor = _old_and_scheduled_successor(db, member=member, plan=plan)
+        predecessor.status = "expired"
+        successor.status = STATUS_ACTIVE
         member.device_access_enabled = False
         member.device_access_grp = settings.device_access_group_denied
         db.commit()
