@@ -26,8 +26,11 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/vyonfitclub"
     # Optional read-only prod URL for scripts (not used by the API runtime).
     database_url_prod: str = ""
-    # Optional pytest-only DSN (never used by API runtime or Alembic; avoids Settings load errors from .env).
+    # Pytest/integration Postgres (`TEST_DATABASE_URL`). Loaded for Settings validation only —
+    # application runtime and `database.session` use `database_url` exclusively.
     test_database_url: str = ""
+    # Disposable Postgres for migration roundtrip tests (`MIGRATION_TEST_DATABASE_URL`).
+    migration_test_database_url: str = ""
 
     # ZKTeco device settings (legacy pyzk/Standalone SDK)
     zkteco_device_host: str = "192.168.31.218"

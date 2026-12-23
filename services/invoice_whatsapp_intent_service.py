@@ -20,6 +20,9 @@ from services.membership_message_classification import (
 IST = ZoneInfo("Asia/Kolkata")
 INTENT_STATE_PENDING = "pending"
 
+UQ_INVOICE_WHATSAPP_INTENTS_INVOICE = "uq_invoice_whatsapp_intents_invoice"
+UQ_INVOICE_WHATSAPP_INTENTS_IDEMPOTENCY = "uq_invoice_whatsapp_intents_idempotency"
+
 
 class InvoiceWhatsappIntentConfigurationError(Exception):
     """Trusted AsyncBiz organisation UUID is missing or invalid when staging was requested."""
@@ -38,19 +41,43 @@ def dispatch_date_ist_for_now(now: datetime | None = None) -> date:
     return current.astimezone(IST).date()
 
 
-def _integrity_error_is_duplicate_invoice(exc: IntegrityError) -> bool:
-    """True only when the invoice_id unique constraint fired (safe idempotent recovery)."""
-    orig = getattr(exc, "orig", None)
-    message = str(orig or exc).lower()
-    return "uq_invoice_whatsapp_intents_invoice" in message or (
-        "invoice_whatsapp_delivery_intents" in message and "invoice_id" in message and "unique" in message
-    )
+def _integrity_error_is_recoverable_intent_duplicate(exc: IntegrityError) -> bool:
+    """True only for the two intent unique constraints (invoice_id or idempotency_key)."""
+    message = str(getattr(exc, "orig", exc) or exc).lower()
+    return UQ_INVOICE_WHATSAPP_INTENTS_INVOICE in message or UQ_INVOICE_WHATSAPP_INTENTS_IDEMPOTENCY in message
 
 
 def _existing_intent_for_invoice(session: Session, invoice_id: int) -> InvoiceWhatsappDeliveryIntent | None:
     return session.execute(
         select(InvoiceWhatsappDeliveryIntent).where(InvoiceWhatsappDeliveryIntent.invoice_id == invoice_id)
     ).scalar_one_or_none()
+
+
+def _existing_intent_for_idempotency_key(
+    session: Session,
+    idempotency_key: str,
+) -> InvoiceWhatsappDeliveryIntent | None:
+    return session.execute(
+        select(InvoiceWhatsappDeliveryIntent).where(
+            InvoiceWhatsappDeliveryIntent.idempotency_key == idempotency_key
+        )
+    ).scalar_one_or_none()
+
+
+def _recover_intent_after_duplicate(
+    session: Session,
+    *,
+    invoice_id: int,
+    idempotency_key: str,
+) -> InvoiceWhatsappDeliveryIntent:
+    by_invoice = _existing_intent_for_invoice(session, invoice_id)
+    by_key = _existing_intent_for_idempotency_key(session, idempotency_key)
+    candidate = by_invoice or by_key
+    if candidate is None:
+        raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_persist_failed")
+    if candidate.invoice_id != invoice_id or candidate.idempotency_key != idempotency_key:
+        raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
+    return candidate
 
 
 def resolve_trusted_organization_id() -> UUID:
@@ -110,10 +137,11 @@ def stage_invoice_whatsapp_delivery_intent(
                 session.add(row)
                 session.flush()
         except IntegrityError as exc:
-            if not _integrity_error_is_duplicate_invoice(exc):
+            if not _integrity_error_is_recoverable_intent_duplicate(exc):
                 raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_persist_failed") from exc
-            dup = _existing_intent_for_invoice(session, invoice_id)
-            if dup is not None:
-                return dup
-            raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_persist_failed") from exc
+            return _recover_intent_after_duplicate(
+                session,
+                invoice_id=invoice_id,
+                idempotency_key=idempotency_key,
+            )
         return row

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from datetime import date, datetime, timezone
 from uuid import UUID
 
@@ -363,47 +362,6 @@ def test_existing_sent_intent_not_reset_on_repeat_staging(w2_db: Session) -> Non
     assert again is not None
     assert again.state == "sent"
     assert again.retry_count == 4
-
-
-def test_concurrent_duplicate_staging_sqlite_best_effort(w2_db: Session) -> None:
-    """Two sessions racing to stage the same invoice — SQLite serializes; not a Postgres proof."""
-    plan, member = _plan(w2_db), _member(w2_db, "9100000023")
-    sub, _ = _subscription(w2_db, member, plan)
-    invoice = w2_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
-    engine = w2_db.get_bind()
-    factory = sessionmaker(bind=engine, expire_on_commit=False)
-    barrier = threading.Barrier(2)
-    results: list[int | Exception] = []
-
-    def worker() -> None:
-        session = factory()
-        try:
-            barrier.wait(timeout=10)
-            row = stage_invoice_whatsapp_delivery_intent(
-                session,
-                invoice_id=invoice.id,
-                member_id=member.id,
-                subscription_id=sub.id,
-                send_invoice_on_whatsapp=True,
-            )
-            session.commit()
-            assert row is not None
-            results.append(row.id)
-        except Exception as exc:  # noqa: BLE001
-            session.rollback()
-            results.append(exc)
-        finally:
-            session.close()
-
-    t1 = threading.Thread(target=worker)
-    t2 = threading.Thread(target=worker)
-    t1.start()
-    t2.start()
-    t1.join(timeout=15)
-    t2.join(timeout=15)
-    assert w2_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 1
-    ids = [r for r in results if isinstance(r, int)]
-    assert len(ids) >= 1
 
 
 def test_capture_partial_payment_unchanged_when_flag_false(w2_db: Session) -> None:

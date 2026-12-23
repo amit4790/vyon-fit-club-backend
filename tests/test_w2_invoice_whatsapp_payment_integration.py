@@ -151,6 +151,31 @@ def test_http_capture_without_flag_leaves_no_intent(admin_client: TestClient, pa
     assert payment_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
 
 
+def test_http_capture_omits_whatsapp_field_leaves_no_intent(admin_client: TestClient, payment_db: Session) -> None:
+    """JSON body without send_invoice_on_whatsapp — schema default false, no intent."""
+    plan = _seed_plan(payment_db)
+    member = _seed_member(payment_db, "9200000099")
+    sub, _ = SubscriptionService(payment_db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        assignment_intent=ASSIGNMENT_INTENT_NEW,
+    )
+    response = admin_client.post(
+        f"/api/admin/subscriptions/{sub.id}/payment",
+        json={
+            "final_amount_received": 1050.0,
+            "amount_paid_today": 1050.0,
+            "payment_mode": "cash",
+        },
+        headers=_auth_headers(),
+    )
+    assert response.status_code == 200
+    body = response.json()["data"]
+    assert body["status"] == "paid"
+    assert payment_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+
+
 def test_http_capture_with_flag_stages_intent(admin_client: TestClient, payment_db: Session) -> None:
     plan = _seed_plan(payment_db)
     member = _seed_member(payment_db, "9200000002")
