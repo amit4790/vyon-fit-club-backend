@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/vyonfitclub"
     # Optional read-only prod URL for scripts (not used by the API runtime).
     database_url_prod: str = ""
+    # Pytest/integration Postgres (`TEST_DATABASE_URL`). Loaded for Settings validation only —
+    # application runtime and `database.session` use `database_url` exclusively.
+    test_database_url: str = ""
+    # Disposable Postgres for migration roundtrip tests (`MIGRATION_TEST_DATABASE_URL`).
+    migration_test_database_url: str = ""
 
     # ZKTeco device settings (legacy pyzk/Standalone SDK)
     zkteco_device_host: str = "192.168.31.218"
@@ -98,6 +103,8 @@ class Settings(BaseSettings):
     gms_vyon_broadcast_sso_request_timeout_seconds: float = 15.0
     gms_vyon_broadcast_sso_request_skew_seconds: int = 90
     gms_members_integration_organization_slug: str = "vyon"
+    # AsyncBiz platform organisation UUID for deferred invoice WhatsApp intents (W2). Optional until enabled.
+    gms_vyon_organization_id: str = ""
 
     # Mobile OTP / PIN auth
     mobile_otp_ttl_seconds: int = 300

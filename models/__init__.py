@@ -15,6 +15,7 @@ from .attendance_punch import AttendancePunch
 from .otp_challenge import OtpChallenge
 from .website_enquiry import WebsiteEnquiry
 from .body_assessment import BodyAssessment, BodyAssessmentMetric
+from .invoice_whatsapp_delivery_intent import InvoiceWhatsappDeliveryIntent
 
 __all__ = [
 	"User",
@@ -34,4 +35,5 @@ __all__ = [
 	"WebsiteEnquiry",
 	"BodyAssessment",
 	"BodyAssessmentMetric",
+	"InvoiceWhatsappDeliveryIntent",
 ]
