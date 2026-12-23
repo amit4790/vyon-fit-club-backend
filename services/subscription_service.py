@@ -16,6 +16,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from sqlalchemy.orm import Session
 
 from core.config import settings
+from core.device_member_sync import member_has_push_user_on_devices
 from core.membership_business_date import membership_business_today
 from core.membership_lifecycle import (
     ASSIGNMENT_INTENT_CONVERSION,
@@ -341,10 +342,8 @@ class SubscriptionService:
             if enabled
             else settings.device_access_group_denied
         )
-        if member.device_access_enabled is None:
+        if member.device_access_enabled is None or member.device_access_grp is None:
             return False
-        if member.device_access_grp is None:
-            return member.device_access_enabled == enabled
         return member.device_access_enabled == enabled and member.device_access_grp == expected_grp
 
     def _sync_device_access_for_members(self, member_ids: set[int]) -> tuple[int, int]:
@@ -361,6 +360,8 @@ class SubscriptionService:
         for member_id in member_ids:
             member = self.repo.get_member_by_id(member_id)
             if not member:
+                continue
+            if not member_has_push_user_on_devices(member):
                 continue
             enabled = self.repo.member_has_active_membership(member_id, today)
             if self._member_device_access_matches_entitlement(member, enabled=enabled):

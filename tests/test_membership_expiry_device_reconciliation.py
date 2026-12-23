@@ -23,6 +23,7 @@ from core.membership_lifecycle import (
 from database import Base
 from models import Invoice, Member, MembershipPlan, MembershipSubscription
 from repositories.subscription_repository import SubscriptionRepository
+from core.device_member_sync import member_has_push_user_on_devices
 from services.membership_lifecycle_service import MembershipLifecycleService
 from services.subscription_service import SubscriptionService
 
@@ -58,6 +59,7 @@ def _seed(db: Session) -> tuple[Member, MembershipPlan]:
         mobile_number="9900000232",
         joined_at=date(2026, 1, 1),
         status="active",
+        device_sync_status="synced",
         device_access_enabled=True,
         device_access_grp=settings.device_access_group_active,
     )
@@ -512,6 +514,133 @@ class TestMandatoryRenewalSuccessorDeviceLifecycle:
                 member.full_name,
                 enabled=True,
             )
+
+
+class TestDeviceAccessEntitlementMatching:
+    def test_entitled_true_enabled_null_grp_not_matched(self):
+        member = Member(
+            full_name="Unknown Grp",
+            mobile_number="9900000991",
+            joined_at=date(2026, 1, 1),
+            status="active",
+            device_sync_status="synced",
+        )
+        member.device_access_enabled = True
+        member.device_access_grp = None
+        assert (
+            SubscriptionService._member_device_access_matches_entitlement(member, enabled=True)
+            is False
+        )
+
+    def test_not_entitled_false_enabled_null_grp_not_matched(self):
+        member = Member(
+            full_name="Unknown Grp Denied",
+            mobile_number="9900000992",
+            joined_at=date(2026, 1, 1),
+            status="active",
+            device_sync_status="synced",
+        )
+        member.device_access_enabled = False
+        member.device_access_grp = None
+        assert (
+            SubscriptionService._member_device_access_matches_entitlement(member, enabled=False)
+            is False
+        )
+
+    def test_both_fields_set_after_ack_counts_as_matched(self):
+        member = Member(
+            full_name="Acked",
+            mobile_number="9900000993",
+            joined_at=date(2026, 1, 1),
+            status="active",
+            device_sync_status="synced",
+        )
+        member.device_access_enabled = True
+        member.device_access_grp = settings.device_access_group_active
+        assert (
+            SubscriptionService._member_device_access_matches_entitlement(member, enabled=True)
+            is True
+        )
+
+
+class TestPushUserRegistrationGuard:
+    def test_unlinked_member_skips_userinfo_command(self, db: Session, monkeypatch):
+        member, plan = _seed(db)
+        member.device_sync_status = "unlinked"
+        member.device_access_enabled = False
+        member.device_access_grp = None
+        db.add(
+            _active_sub(
+                member_id=member.id,
+                plan_id=plan.id,
+                start=date.today() - timedelta(days=1),
+                end=date.today() + timedelta(days=10),
+            )
+        )
+        db.commit()
+        assert member_has_push_user_on_devices(member) is False
+
+        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
+        mock_push = MagicMock()
+        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
+            SubscriptionService(db)._sync_device_access_for_members({member.id})
+
+        mock_push.set_member_access_on_devices.assert_not_called()
+
+    def test_synced_member_unknown_grp_queues_reconciliation(self, db: Session, monkeypatch):
+        member, plan = _seed(db)
+        member.device_sync_status = "synced"
+        member.device_access_enabled = True
+        member.device_access_grp = None
+        db.add(
+            _active_sub(
+                member_id=member.id,
+                plan_id=plan.id,
+                start=date.today() - timedelta(days=1),
+                end=date.today() + timedelta(days=10),
+            )
+        )
+        db.commit()
+        assert member_has_push_user_on_devices(member) is True
+
+        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
+        mock_push = MagicMock()
+        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
+            SubscriptionService(db)._sync_device_access_for_members({member.id})
+
+        mock_push.set_member_access_on_devices.assert_called_once_with(
+            member.id,
+            member.full_name,
+            enabled=True,
+        )
+
+    def test_idempotent_after_ack_updates_both_fields(self, db: Session, monkeypatch):
+        member, plan = _seed(db)
+        member.device_sync_status = "synced"
+        member.device_access_enabled = True
+        member.device_access_grp = None
+        db.add(
+            _active_sub(
+                member_id=member.id,
+                plan_id=plan.id,
+                start=date.today() - timedelta(days=1),
+                end=date.today() + timedelta(days=10),
+            )
+        )
+        db.commit()
+
+        monkeypatch.setattr("services.subscription_service.settings.device_push_enabled", True)
+        mock_push = MagicMock()
+        with patch("services.push_device_service.PushDeviceService", return_value=mock_push):
+            SubscriptionService(db)._sync_device_access_for_members({member.id})
+            assert mock_push.set_member_access_on_devices.call_count == 1
+
+            member.device_access_grp = settings.device_access_group_active
+            db.commit()
+
+            SubscriptionService(db)._sync_device_access_for_members({member.id})
+
+        assert mock_push.set_member_access_on_devices.call_count == 1
 
 
 class TestRepositoryReconciliationCandidates:
