@@ -35,6 +35,27 @@ def _validate_pdf_bytes(payload: bytes) -> None:
         raise InvoiceNotFoundError("Invoice PDF content is not valid")
 
 
+def _read_pdf_file(pdf_path: Path) -> bytes:
+    if not pdf_path.is_file():
+        raise InvoiceNotFoundError("Invoice PDF is not available")
+    try:
+        size = pdf_path.stat().st_size
+    except OSError as exc:
+        raise InvoiceNotFoundError("Invoice PDF is not available") from exc
+    if size > _PDF_MAX_BYTES:
+        raise InvoiceNotFoundError("Invoice PDF exceeds maximum allowed size")
+    if size == 0:
+        raise InvoiceNotFoundError("Invoice PDF is empty")
+    try:
+        content = pdf_path.read_bytes()
+    except OSError as exc:
+        raise InvoiceNotFoundError("Invoice PDF is not available") from exc
+    if len(content) > _PDF_MAX_BYTES:
+        raise InvoiceNotFoundError("Invoice PDF exceeds maximum allowed size")
+    _validate_pdf_bytes(content)
+    return content
+
+
 def invoice_pdf_for_gms(
     db: Session,
     *,
@@ -67,11 +88,6 @@ def invoice_pdf_for_gms(
     except InvoiceNotFoundError as exc:
         raise InvoiceNotFoundError(str(exc)) from exc
 
-    try:
-        content = Path(path).read_bytes()
-    except OSError as exc:
-        raise InvoiceNotFoundError("Invoice PDF is not available") from exc
-
-    _validate_pdf_bytes(content)
+    content = _read_pdf_file(Path(path))
     filename = _sanitize_filename(invoice.id, invoice.invoice_number)
     return content, filename

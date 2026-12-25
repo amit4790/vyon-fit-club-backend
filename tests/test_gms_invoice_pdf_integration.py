@@ -116,44 +116,44 @@ def test_invoice_pdf_rejects_wrong_slug(integration_settings, api_client: TestCl
 
 
 def test_invoice_pdf_returns_pdf_bytes(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
-  pdf_file = tmp_path / "inv.pdf"
-  pdf_file.write_bytes(b"%PDF-1.4 test")
+    pdf_file = tmp_path / "inv.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4 test")
 
-  class FakeInvoice:
-      id = 1
-      member_id = 2
-      subscription_id = 3
-      invoice_number = "INV-1"
+    class FakeInvoice:
+        id = 1
+        member_id = 2
+        subscription_id = 3
+        invoice_number = "INV-1"
 
-  with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
-      instance = Svc.return_value
-      instance.get_invoice_pdf_path.return_value = pdf_file
-      instance.repo.get_invoice_by_id.return_value = FakeInvoice()
-      res = _signed_post(api_client, _payload())
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        instance = Svc.return_value
+        instance.get_invoice_pdf_path.return_value = pdf_file
+        instance.repo.get_invoice_by_id.return_value = FakeInvoice()
+        res = _signed_post(api_client, _payload())
 
-  assert res.status_code == 200
-  assert res.headers["content-type"].startswith("application/pdf")
-  assert res.content.startswith(b"%PDF-")
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("application/pdf")
+    assert res.content.startswith(b"%PDF-")
 
 
 def test_invoice_pdf_member_mismatch_unauthorized(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
-  pdf_file = tmp_path / "inv.pdf"
-  pdf_file.write_bytes(b"%PDF-1.4 test")
+    pdf_file = tmp_path / "inv.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4 test")
 
-  class FakeInvoice:
-      id = 1
-      member_id = 99
-      subscription_id = 3
-      invoice_number = "INV-1"
+    class FakeInvoice:
+        id = 1
+        member_id = 99
+        subscription_id = 3
+        invoice_number = "INV-1"
 
-  with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
-      instance = Svc.return_value
-      instance.get_invoice_pdf_path.return_value = pdf_file
-      instance.repo.get_invoice_by_id.return_value = FakeInvoice()
-      res = _signed_post(api_client, _payload(member_id=2))
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        instance = Svc.return_value
+        instance.get_invoice_pdf_path.return_value = pdf_file
+        instance.repo.get_invoice_by_id.return_value = FakeInvoice()
+        res = _signed_post(api_client, _payload(member_id=2))
 
-  assert res.status_code == 401
-  Svc.return_value.get_invoice_pdf_path.assert_not_called()
+    assert res.status_code == 401
+    Svc.return_value.get_invoice_pdf_path.assert_not_called()
 
 
 def test_invoice_pdf_subscription_mismatch_skips_pdf_path(integration_settings, api_client: TestClient) -> None:
@@ -265,9 +265,27 @@ def test_invoice_pdf_missing_invoice_returns_404(integration_settings, api_clien
     Svc.return_value.get_invoice_pdf_path.assert_not_called()
 
 
-def test_invoice_pdf_oversized_rejected(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
-    pdf_file = tmp_path / "big.pdf"
-    pdf_file.write_bytes(b"%PDF-" + b"x" * (10 * 1024 * 1024))
+def test_invoice_pdf_missing_file_returns_404(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
+    missing = tmp_path / "missing.pdf"
+
+    class FakeInvoice:
+        id = 1
+        member_id = 2
+        subscription_id = 3
+        invoice_number = "INV-1"
+
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        Svc.return_value.repo.get_invoice_by_id.return_value = FakeInvoice()
+        Svc.return_value.get_invoice_pdf_path.return_value = missing
+        res = _signed_post(api_client, _payload())
+
+    assert res.status_code == 404
+    assert "path" not in res.text.lower()
+
+
+def test_invoice_pdf_unreadable_file_returns_404(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
+    pdf_file = tmp_path / "locked.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4")
 
     class FakeInvoice:
         id = 1
@@ -278,8 +296,52 @@ def test_invoice_pdf_oversized_rejected(integration_settings, api_client: TestCl
     with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
         Svc.return_value.repo.get_invoice_by_id.return_value = FakeInvoice()
         Svc.return_value.get_invoice_pdf_path.return_value = pdf_file
-        res = _signed_post(api_client, _payload())
+        with patch.object(Path, "read_bytes", side_effect=OSError("permission denied")):
+            with patch.object(Path, "is_file", return_value=True):
+                with patch.object(Path, "stat", return_value=MagicMock(st_size=len(b"%PDF-1.4"))):
+                    res = _signed_post(api_client, _payload())
 
+    assert res.status_code == 404
+
+
+def test_invoice_pdf_disappears_between_stat_and_read(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
+    pdf_file = tmp_path / "race.pdf"
+
+    class FakeInvoice:
+        id = 1
+        member_id = 2
+        subscription_id = 3
+        invoice_number = "INV-1"
+
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        Svc.return_value.repo.get_invoice_by_id.return_value = FakeInvoice()
+        Svc.return_value.get_invoice_pdf_path.return_value = pdf_file
+        with patch.object(Path, "is_file", return_value=True):
+            with patch.object(Path, "stat", return_value=MagicMock(st_size=9)):
+                with patch.object(Path, "read_bytes", side_effect=FileNotFoundError("gone")):
+                    res = _signed_post(api_client, _payload())
+
+    assert res.status_code == 404
+
+
+def test_invoice_pdf_oversized_rejected_before_read(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
+    pdf_file = tmp_path / "big.pdf"
+
+    class FakeInvoice:
+        id = 1
+        member_id = 2
+        subscription_id = 3
+        invoice_number = "INV-1"
+
+    oversize = 10 * 1024 * 1024 + 1
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        Svc.return_value.repo.get_invoice_by_id.return_value = FakeInvoice()
+        Svc.return_value.get_invoice_pdf_path.return_value = pdf_file
+        with patch.object(Path, "is_file", return_value=True):
+            with patch.object(Path, "stat", return_value=MagicMock(st_size=oversize)):
+                with patch.object(Path, "read_bytes") as read_mock:
+                    res = _signed_post(api_client, _payload())
+    read_mock.assert_not_called()
     assert res.status_code == 404
 
 
