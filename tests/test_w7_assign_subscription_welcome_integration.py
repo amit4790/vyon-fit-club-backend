@@ -48,6 +48,10 @@ def _service(db):
     return SubscriptionService(db)
 
 
+def _assign(svc: SubscriptionService, member_id: int, plan_id: int):
+    return svc.assign_subscription(member_id, plan_id, start_date=date.today())
+
+
 def test_first_assign_commits_membership_invoice_and_welcome_outbox(assign_db) -> None:
     db = assign_db
     plan = MembershipPlan(
@@ -68,7 +72,7 @@ def test_first_assign_commits_membership_invoice_and_welcome_outbox(assign_db) -
     svc = _service(db)
     with patch.object(svc.notifier, "send_invoice_issued", return_value=[]):
         with patch.object(svc.notifier, "send_welcome") as send_welcome:
-            sub, notifications = svc.assign_subscription(member.id, plan.id)
+            sub, notifications = _assign(svc, member.id, plan.id)
     from models.membership_subscription import MembershipSubscription
 
     assert sub.id
@@ -106,11 +110,16 @@ def test_renewal_assignment_does_not_stage_welcome(assign_db) -> None:
     svc = _service(db)
     with patch.object(svc.notifier, "send_invoice_issued", return_value=[]):
         with patch.object(svc.notifier, "send_welcome"):
-            svc.assign_subscription(member.id, plan.id)
+            _assign(svc, member.id, plan.id)
     assert db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+    from models.membership_subscription import MembershipSubscription
+
+    first_sub = db.execute(select(MembershipSubscription)).scalar_one()
+    first_sub.status = "expired"
+    db.commit()
     with patch.object(svc.notifier, "send_invoice_issued", return_value=[]):
         with patch.object(svc.notifier, "send_welcome"):
-            svc.assign_subscription(member.id, plan.id)
+            _assign(svc, member.id, plan.id)
     assert db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
 
 
@@ -132,10 +141,22 @@ def test_invoice_issued_notification_still_fires(assign_db) -> None:
     db.add_all([plan, member])
     db.commit()
     svc = _service(db)
-    issued = MagicMock(return_value=["email"])
+    from services.notification_service import DeliveryResult
+
+    issued = MagicMock(
+        return_value=[
+            DeliveryResult(
+                channel="email",
+                target="member@example.com",
+                status="sent",
+                message="ok",
+                mock_message_id="mock-1",
+            ),
+        ]
+    )
     with patch.object(svc.notifier, "send_invoice_issued", issued):
         with patch.object(svc.notifier, "send_welcome"):
-            svc.assign_subscription(member.id, plan.id)
+            _assign(svc, member.id, plan.id)
     issued.assert_called_once()
 
 
@@ -165,7 +186,7 @@ def test_staging_failure_rolls_back_assignment(assign_db, monkeypatch: pytest.Mo
     monkeypatch.setattr(staging, "stage_membership_welcome_on_assignment_if_first_ever", _boom)
     svc = _service(db)
     with pytest.raises(staging.MembershipWelcomeStagingError):
-        svc.assign_subscription(member.id, plan.id)
+        _assign(svc, member.id, plan.id)
     from models.membership_subscription import MembershipSubscription
 
     assert db.execute(select(func.count()).select_from(MembershipSubscription)).scalar_one() == 0

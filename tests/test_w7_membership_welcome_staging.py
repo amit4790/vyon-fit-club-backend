@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from uuid import UUID
 
 import pytest
@@ -15,7 +15,10 @@ from business_outbox.membership_welcome_payload import validate_membership_welco
 from core.config import settings
 from database import Base
 from models import BusinessOutboxEvent, Member, MembershipPlan, MembershipSubscription
-from services.membership_welcome_outbox_service import outbox_event_id_for_membership_welcome
+from services.membership_welcome_outbox_service import (
+    outbox_event_id_for_membership_welcome,
+    stage_membership_welcome_outbox_event,
+)
 from services.membership_welcome_staging_service import stage_membership_welcome_on_assignment_if_first_ever
 
 _ORG = "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee"
@@ -148,8 +151,22 @@ def test_duplicate_staging_same_subscription_is_idempotent(w7_db: Session) -> No
     w7_db.add(sub)
     w7_db.flush()
     key = f"vyon:membership-welcome:{sub.id}"
-    e1 = stage_membership_welcome_on_assignment_if_first_ever(w7_db, member_id=member.id, subscription_id=sub.id)
-    e2 = stage_membership_welcome_on_assignment_if_first_ever(w7_db, member_id=member.id, subscription_id=sub.id)
+    org_uuid = UUID(_ORG)
+    occurred_at = datetime(2025, 6, 1, 12, 0, tzinfo=timezone.utc)
+    e1 = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=occurred_at,
+    )
+    e2 = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=occurred_at,
+    )
     assert e1 == e2 == outbox_event_id_for_membership_welcome(key)
     w7_db.commit()
     assert w7_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
