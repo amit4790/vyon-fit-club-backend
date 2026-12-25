@@ -102,11 +102,9 @@ def _signed_post(client: TestClient, payload: dict):
 def _payload(**overrides):
     base = {
         "gms_organization_slug": "vyon",
-        "organization_id": str(uuid4()),
         "invoice_id": 1,
         "member_id": 2,
         "subscription_id": 3,
-        "idempotency_key": "vyon:invoice:1",
     }
     base.update(overrides)
     return base

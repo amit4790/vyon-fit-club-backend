@@ -41,6 +41,12 @@ def invoice_pdf_for_gms(
     payload: GmsInvoicePdfRequest,
     expected_organization_slug: str,
 ) -> tuple[bytes, str]:
+    """
+    Trust boundary: one Vyon deployment ↔ one configured ``gms_organization_slug`` (HMAC).
+
+    GMS tenant ``organization_id`` is enforced on the GMS side before this call; it is not
+    re-validated here because Vyon has no authoritative multi-tenant org UUID map.
+    """
     expected = expected_organization_slug.strip().lower()
     provided = payload.gms_organization_slug.strip().lower()
     if not expected or provided != expected:

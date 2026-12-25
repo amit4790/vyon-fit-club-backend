@@ -114,11 +114,14 @@ class GmsMembershipEligibilityResponse(BaseModel):
 
 
 class GmsInvoicePdfRequest(BaseModel):
-    """Trusted invoice PDF fetch for GMS Broadcast invoice WhatsApp (W6)."""
+    """
+    Trusted invoice PDF fetch for GMS Broadcast invoice WhatsApp (W6).
+
+    Vyon deployment is single-organisation: trust boundary is the configured
+    ``gms_organization_slug`` plus HMAC (not a per-request GMS organisation UUID).
+    """
 
     gms_organization_slug: str = Field(..., min_length=1, max_length=64)
-    organization_id: str = Field(..., min_length=36, max_length=36)
     invoice_id: StrictInt = Field(..., gt=0)
     member_id: StrictInt = Field(..., gt=0)
     subscription_id: StrictInt = Field(..., gt=0)
-    idempotency_key: str = Field(..., min_length=8, max_length=200)
