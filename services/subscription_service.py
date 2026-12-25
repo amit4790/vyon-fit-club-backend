@@ -642,6 +642,15 @@ class SubscriptionService:
                     lifecycle.link_scheduled_renewal_to_anchor(row, anchor=anchor)
             invoice.subscription_id = row.id
             self.invoice_repo.create_invoice(invoice)
+            from services.membership_welcome_staging_service import (
+                stage_membership_welcome_on_assignment_if_first_ever,
+            )
+
+            stage_membership_welcome_on_assignment_if_first_ever(
+                self.db,
+                member_id=member_id,
+                subscription_id=row.id,
+            )
             self.db.commit()
             self.db.refresh(row)
             self.db.refresh(invoice)
@@ -649,15 +658,7 @@ class SubscriptionService:
             self.db.rollback()
             raise
 
-        # Notifications are best-effort for dummy integrations and should not fail assignment.
-        welcome_results = self.notifier.send_welcome(
-            member_name=member.full_name,
-            email=member.email,
-            phone=member.phone,
-            plan_label=plan.name,
-            start_date=row.start_date,
-            end_date=row.end_date,
-        )
+        # Welcome WhatsApp is staged in the assignment transaction (W7 outbox); no Vyon Meta send.
         invoice_results = self.notifier.send_invoice_issued(
             member_name=member.full_name,
             email=member.email,
@@ -666,7 +667,7 @@ class SubscriptionService:
             amount=float(invoice.amount),
         )
 
-        notifications = [asdict(item) for item in [*welcome_results, *invoice_results]]
+        notifications = [asdict(item) for item in invoice_results]
         # New active plan → re-enable face/access on biometric devices.
         self._sync_device_access_for_members({member_id})
         return self._to_subscription_response(row, duration_label_override=duration_label), notifications
