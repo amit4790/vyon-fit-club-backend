@@ -204,3 +204,105 @@ def test_invoice_pdf_rejects_invalid_pdf_bytes(integration_settings, api_client:
         res = _signed_post(api_client, _payload())
 
     assert res.status_code == 404
+
+
+def test_invoice_pdf_rejects_expired_timestamp(integration_settings, api_client: TestClient) -> None:
+    res, _, _ = _signed_post_with_ts(api_client, _payload(), timestamp="1")
+    assert res.status_code == 401
+
+
+def test_invoice_pdf_rejects_future_timestamp(integration_settings, api_client: TestClient) -> None:
+    import time
+
+    future = str(int(time.time()) + 999_999)
+    res, _, _ = _signed_post_with_ts(api_client, _payload(), timestamp=future)
+    assert res.status_code == 401
+
+
+def test_invoice_pdf_rejects_replayed_nonce(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
+    pdf_file = tmp_path / "inv.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4")
+
+    class FakeInvoice:
+        id = 1
+        member_id = 2
+        subscription_id = 3
+        invoice_number = "INV-1"
+
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        Svc.return_value.repo.get_invoice_by_id.return_value = FakeInvoice()
+        Svc.return_value.get_invoice_pdf_path.return_value = pdf_file
+        first, nonce, raw_body = _signed_post_with_ts(api_client, _payload())
+        assert first.status_code == 200
+        ts = current_unix_timestamp()
+        canonical = build_canonical_request(
+            method="POST",
+            path=_PATH,
+            timestamp=ts,
+            nonce=nonce,
+            raw_body=raw_body,
+        )
+        signature = sign_canonical_request(canonical, secret=_TEST_SECRET)
+        replay = api_client.post(
+            _PATH,
+            content=raw_body,
+            headers={
+                HEADER_TIMESTAMP: ts,
+                HEADER_NONCE: nonce,
+                HEADER_SIGNATURE: signature,
+                "Content-Type": "application/json",
+            },
+        )
+    assert replay.status_code == 401
+
+
+def test_invoice_pdf_missing_invoice_returns_404(integration_settings, api_client: TestClient) -> None:
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        Svc.return_value.repo.get_invoice_by_id.return_value = None
+        Svc.return_value.get_invoice_pdf_path = MagicMock()
+        res = _signed_post(api_client, _payload(invoice_id=404))
+    assert res.status_code == 404
+    Svc.return_value.get_invoice_pdf_path.assert_not_called()
+
+
+def test_invoice_pdf_oversized_rejected(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
+    pdf_file = tmp_path / "big.pdf"
+    pdf_file.write_bytes(b"%PDF-" + b"x" * (10 * 1024 * 1024))
+
+    class FakeInvoice:
+        id = 1
+        member_id = 2
+        subscription_id = 3
+        invoice_number = "INV-1"
+
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        Svc.return_value.repo.get_invoice_by_id.return_value = FakeInvoice()
+        Svc.return_value.get_invoice_pdf_path.return_value = pdf_file
+        res = _signed_post(api_client, _payload())
+
+    assert res.status_code == 404
+
+
+def _signed_post_with_ts(client: TestClient, payload: dict, *, timestamp: str | None = None):
+    raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ts = timestamp or current_unix_timestamp()
+    nonce = generate_request_nonce()
+    canonical = build_canonical_request(
+        method="POST",
+        path=_PATH,
+        timestamp=ts,
+        nonce=nonce,
+        raw_body=raw_body,
+    )
+    signature = sign_canonical_request(canonical, secret=_TEST_SECRET)
+    response = client.post(
+        _PATH,
+        content=raw_body,
+        headers={
+            HEADER_TIMESTAMP: ts,
+            HEADER_NONCE: nonce,
+            HEADER_SIGNATURE: signature,
+            "Content-Type": "application/json",
+        },
+    )
+    return response, nonce, raw_body
