@@ -16,10 +16,12 @@ GMS_MEMBERS_LIST_PATH: Final = "/api/integrations/gms/members/list"
 GMS_MEMBERS_MEMBERSHIP_ELIGIBILITY_PATH: Final = (
     "/api/integrations/gms/members/membership-eligibility"
 )
+GMS_INVOICE_PDF_PATH: Final = "/api/integrations/gms/invoices/pdf"
 
 __all__ = [
     "GMS_MEMBERS_LIST_PATH",
     "GMS_MEMBERS_MEMBERSHIP_ELIGIBILITY_PATH",
+    "GMS_INVOICE_PDF_PATH",
     "build_canonical_request",
     "current_unix_timestamp",
     "generate_request_nonce",
