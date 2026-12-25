@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -153,3 +153,54 @@ def test_invoice_pdf_member_mismatch_unauthorized(integration_settings, api_clie
       res = _signed_post(api_client, _payload(member_id=2))
 
   assert res.status_code == 401
+  Svc.return_value.get_invoice_pdf_path.assert_not_called()
+
+
+def test_invoice_pdf_subscription_mismatch_skips_pdf_path(integration_settings, api_client: TestClient) -> None:
+    class FakeInvoice:
+        id = 1
+        member_id = 2
+        subscription_id = 99
+        invoice_number = "INV-1"
+
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        Svc.return_value.repo.get_invoice_by_id.return_value = FakeInvoice()
+        Svc.return_value.get_invoice_pdf_path = MagicMock()
+        res = _signed_post(api_client, _payload(subscription_id=3))
+
+    assert res.status_code == 401
+    Svc.return_value.get_invoice_pdf_path.assert_not_called()
+
+
+def test_invoice_pdf_rejects_bad_signature(integration_settings, api_client: TestClient) -> None:
+    raw_body = json.dumps(_payload(), separators=(",", ":")).encode("utf-8")
+    res = api_client.post(
+        _PATH,
+        content=raw_body,
+        headers={
+            HEADER_TIMESTAMP: current_unix_timestamp(),
+            HEADER_NONCE: generate_request_nonce(),
+            HEADER_SIGNATURE: "deadbeef",
+            "Content-Type": "application/json",
+        },
+    )
+    assert res.status_code == 401
+
+
+def test_invoice_pdf_rejects_invalid_pdf_bytes(integration_settings, api_client: TestClient, tmp_path: Path) -> None:
+    pdf_file = tmp_path / "inv.pdf"
+    pdf_file.write_bytes(b"not-pdf")
+
+    class FakeInvoice:
+        id = 1
+        member_id = 2
+        subscription_id = 3
+        invoice_number = "INV-1"
+
+    with patch("services.gms_invoice_pdf_integration_service.InvoiceService") as Svc:
+        instance = Svc.return_value
+        instance.repo.get_invoice_by_id.return_value = FakeInvoice()
+        instance.get_invoice_pdf_path.return_value = pdf_file
+        res = _signed_post(api_client, _payload())
+
+    assert res.status_code == 404

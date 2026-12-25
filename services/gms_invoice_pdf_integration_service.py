@@ -53,21 +53,25 @@ def invoice_pdf_for_gms(
         raise GmsMembersIntegrationAuthError()
 
     service = InvoiceService(db, viewer_role=UserRole.SUPER_ADMIN.value)
-    try:
-        path = service.get_invoice_pdf_path(payload.invoice_id)
-    except InvoiceNotFoundError as exc:
-        raise InvoiceNotFoundError(str(exc)) from exc
-
     invoice = service.repo.get_invoice_by_id(payload.invoice_id)
     if invoice is None:
         raise InvoiceNotFoundError("Invoice not found")
+
     if int(invoice.member_id) != int(payload.member_id):
         raise GmsMembersIntegrationAuthError()
     if int(invoice.subscription_id) != int(payload.subscription_id):
         raise GmsMembersIntegrationAuthError()
 
-    pdf_path = Path(path)
-    content = pdf_path.read_bytes()
+    try:
+        path = service.get_invoice_pdf_path(payload.invoice_id)
+    except InvoiceNotFoundError as exc:
+        raise InvoiceNotFoundError(str(exc)) from exc
+
+    try:
+        content = Path(path).read_bytes()
+    except OSError as exc:
+        raise InvoiceNotFoundError("Invoice PDF is not available") from exc
+
     _validate_pdf_bytes(content)
     filename = _sanitize_filename(invoice.id, invoice.invoice_number)
     return content, filename
