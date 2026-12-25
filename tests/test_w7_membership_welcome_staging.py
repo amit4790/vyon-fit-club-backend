@@ -1,0 +1,155 @@
+"""W7 — membership welcome outbox staging on assignment (not executed by agent)."""
+
+from __future__ import annotations
+
+from datetime import date
+from uuid import UUID
+
+import pytest
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from business_outbox.event_types import BusinessEventType
+from business_outbox.membership_welcome_payload import validate_membership_welcome_payload
+from core.config import settings
+from database import Base
+from models import BusinessOutboxEvent, Member, MembershipPlan, MembershipSubscription
+from services.membership_welcome_outbox_service import outbox_event_id_for_membership_welcome
+from services.membership_welcome_staging_service import stage_membership_welcome_on_assignment_if_first_ever
+
+_ORG = "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee"
+_TABLES = [
+    Member.__table__,
+    MembershipPlan.__table__,
+    MembershipSubscription.__table__,
+    BusinessOutboxEvent.__table__,
+]
+
+
+@pytest.fixture()
+def w7_db(monkeypatch: pytest.MonkeyPatch) -> Session:
+    monkeypatch.setattr(settings, "gms_vyon_organization_id", _ORG)
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine, tables=_TABLES)
+    session = sessionmaker(bind=engine)()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def _seed_member_plan(db: Session) -> tuple[Member, MembershipPlan]:
+    plan = MembershipPlan(
+        name="W7",
+        family_name="F",
+        duration_months=1,
+        duration_label="1m",
+        duration_days=30,
+        base_price=100,
+        tax_percent=5,
+        total_price=105,
+        price=105,
+        is_active=True,
+    )
+    member = Member(full_name="W7", mobile_number="9500000777", joined_at=date.today(), status="active")
+    db.add_all([plan, member])
+    db.flush()
+    return member, plan
+
+
+def test_first_subscription_stages_one_welcome_event(w7_db: Session) -> None:
+    member, plan = _seed_member_plan(w7_db)
+    sub = MembershipSubscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        end_date=date.today(),
+        base_price=100,
+        tax_percent=5,
+        tax_amount=5,
+        total_amount=105,
+        status="active",
+        payment_status="pending",
+    )
+    w7_db.add(sub)
+    w7_db.flush()
+    event_id = stage_membership_welcome_on_assignment_if_first_ever(
+        w7_db,
+        member_id=member.id,
+        subscription_id=sub.id,
+    )
+    assert event_id is not None
+    w7_db.commit()
+    assert w7_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+    row = w7_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    assert row.event_type == BusinessEventType.MEMBERSHIP_WELCOME_REQUESTED.value
+    validate_membership_welcome_payload(row.payload)
+
+
+def test_renewal_subscription_does_not_stage_welcome(w7_db: Session) -> None:
+    member, plan = _seed_member_plan(w7_db)
+    first = MembershipSubscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date(2024, 1, 1),
+        end_date=date(2024, 2, 1),
+        base_price=100,
+        tax_percent=5,
+        tax_amount=5,
+        total_amount=105,
+        status="expired",
+        payment_status="paid",
+    )
+    w7_db.add(first)
+    w7_db.flush()
+    second = MembershipSubscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        end_date=date.today(),
+        base_price=100,
+        tax_percent=5,
+        tax_amount=5,
+        total_amount=105,
+        status="active",
+        payment_status="pending",
+    )
+    w7_db.add(second)
+    w7_db.flush()
+    assert (
+        stage_membership_welcome_on_assignment_if_first_ever(
+            w7_db,
+            member_id=member.id,
+            subscription_id=second.id,
+        )
+        is None
+    )
+
+
+def test_duplicate_staging_same_subscription_is_idempotent(w7_db: Session) -> None:
+    member, plan = _seed_member_plan(w7_db)
+    sub = MembershipSubscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        end_date=date.today(),
+        base_price=100,
+        tax_percent=5,
+        tax_amount=5,
+        total_amount=105,
+        status="active",
+        payment_status="pending",
+    )
+    w7_db.add(sub)
+    w7_db.flush()
+    key = f"vyon:membership-welcome:{sub.id}"
+    e1 = stage_membership_welcome_on_assignment_if_first_ever(w7_db, member_id=member.id, subscription_id=sub.id)
+    e2 = stage_membership_welcome_on_assignment_if_first_ever(w7_db, member_id=member.id, subscription_id=sub.id)
+    assert e1 == e2 == outbox_event_id_for_membership_welcome(key)
+    w7_db.commit()
+    assert w7_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
