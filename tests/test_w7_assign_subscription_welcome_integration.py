@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import create_engine, func, select
@@ -14,8 +14,6 @@ from core.config import settings
 from database import Base
 from models import BusinessOutboxEvent, Invoice, Member, MembershipPlan, User
 from business_outbox.event_types import BusinessEventType
-from repositories.invoice_repository import InvoiceRepository
-from repositories.subscription_repository import SubscriptionRepository
 from services.subscription_service import SubscriptionService
 
 _ORG = "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee"
@@ -71,12 +69,74 @@ def test_first_assign_commits_membership_invoice_and_welcome_outbox(assign_db) -
     with patch.object(svc.notifier, "send_invoice_issued", return_value=[]):
         with patch.object(svc.notifier, "send_welcome") as send_welcome:
             sub, notifications = svc.assign_subscription(member.id, plan.id)
+    from models.membership_subscription import MembershipSubscription
+
     assert sub.id
+    assert db.execute(select(func.count()).select_from(MembershipSubscription)).scalar_one() == 1
+    assert db.execute(select(func.count()).select_from(Invoice)).scalar_one() == 1
     assert db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
     row = db.execute(select(BusinessOutboxEvent)).scalar_one()
     assert row.event_type == BusinessEventType.MEMBERSHIP_WELCOME_REQUESTED.value
+    assert row.aggregate_type == "membership_subscription"
+    assert row.aggregate_id == str(sub.id)
+    assert row.payload["subscription_id"] == sub.id
+    assert row.payload["member_id"] == member.id
+    assert row.payload["idempotency_key"] == f"vyon:membership-welcome:{sub.id}"
     send_welcome.assert_not_called()
     assert isinstance(notifications, list)
+
+
+def test_renewal_assignment_does_not_stage_welcome(assign_db) -> None:
+    db = assign_db
+    plan = MembershipPlan(
+        name="P",
+        family_name="F",
+        duration_months=1,
+        duration_label="1m",
+        duration_days=30,
+        base_price=100,
+        tax_percent=5,
+        total_price=105,
+        price=105,
+        is_active=True,
+    )
+    member = Member(full_name="B", mobile_number="9500000102", joined_at=date.today(), status="active")
+    db.add_all([plan, member])
+    db.commit()
+    svc = _service(db)
+    with patch.object(svc.notifier, "send_invoice_issued", return_value=[]):
+        with patch.object(svc.notifier, "send_welcome"):
+            svc.assign_subscription(member.id, plan.id)
+    assert db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+    with patch.object(svc.notifier, "send_invoice_issued", return_value=[]):
+        with patch.object(svc.notifier, "send_welcome"):
+            svc.assign_subscription(member.id, plan.id)
+    assert db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+
+
+def test_invoice_issued_notification_still_fires(assign_db) -> None:
+    db = assign_db
+    plan = MembershipPlan(
+        name="P",
+        family_name="F",
+        duration_months=1,
+        duration_label="1m",
+        duration_days=30,
+        base_price=100,
+        tax_percent=5,
+        total_price=105,
+        price=105,
+        is_active=True,
+    )
+    member = Member(full_name="C", mobile_number="9500000103", joined_at=date.today(), status="active")
+    db.add_all([plan, member])
+    db.commit()
+    svc = _service(db)
+    issued = MagicMock(return_value=["email"])
+    with patch.object(svc.notifier, "send_invoice_issued", issued):
+        with patch.object(svc.notifier, "send_welcome"):
+            svc.assign_subscription(member.id, plan.id)
+    issued.assert_called_once()
 
 
 def test_staging_failure_rolls_back_assignment(assign_db, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -110,3 +170,4 @@ def test_staging_failure_rolls_back_assignment(assign_db, monkeypatch: pytest.Mo
 
     assert db.execute(select(func.count()).select_from(MembershipSubscription)).scalar_one() == 0
     assert db.execute(select(func.count()).select_from(Invoice)).scalar_one() == 0
+    assert db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 0
