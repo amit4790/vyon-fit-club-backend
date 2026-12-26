@@ -136,6 +136,8 @@ def test_payment_capture_stages_one_welcome_for_first_membership(
     assert len(welcome) == 1
     assert welcome[0].payload["subscription_id"] == sub.id
     assert welcome[0].payload["member_id"] == member.id
+    inv = w7_inv_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
+    assert welcome[0].payload["invoice_id"] == inv.id
 
 
 def test_pdf_render_failure_stages_zero_welcome(w7_inv_db: Session, monkeypatch: pytest.MonkeyPatch) -> None:

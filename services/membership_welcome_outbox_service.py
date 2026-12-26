@@ -91,6 +91,7 @@ def stage_membership_welcome_outbox_event(
     organization_id: UUID,
     member_id: int,
     subscription_id: int,
+    invoice_id: int | None = None,
     occurred_at: datetime | None = None,
 ) -> UUID:
     idempotency_key = membership_welcome_idempotency_key(subscription_id)
@@ -99,6 +100,7 @@ def stage_membership_welcome_outbox_event(
         subscription_id=subscription_id,
         member_id=member_id,
         idempotency_key=idempotency_key,
+        invoice_id=invoice_id,
     )
     existing = _lookup_welcome_outbox_by_event_id(session, event_id)
     if existing is not None:

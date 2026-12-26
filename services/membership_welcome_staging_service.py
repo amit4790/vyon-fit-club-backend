@@ -73,4 +73,5 @@ def stage_membership_welcome_after_invoice_pdf_if_first_ever(
         organization_id=organization_id,
         member_id=member_id,
         subscription_id=subscription_id,
+        invoice_id=invoice_id,
     )
