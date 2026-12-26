@@ -211,19 +211,55 @@ def test_welcome_staging_failure_rolls_back_payment_capture(
     stub_pdf_render: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from services import membership_welcome_staging_service as staging
+    from services.membership_welcome_staging_service import MembershipWelcomeStagingError
 
     def _boom(*args, **kwargs):  # noqa: ANN002, ANN003
-        raise staging.MembershipWelcomeStagingError("outbox_failed")
+        raise MembershipWelcomeStagingError("outbox_failed")
 
-    monkeypatch.setattr(staging, "stage_membership_welcome_after_invoice_pdf_if_first_ever", _boom)
+    monkeypatch.setattr(
+        "services.invoice_service.stage_membership_welcome_after_invoice_pdf_if_first_ever",
+        _boom,
+    )
     plan, member = _seed_plan_member(w7_inv_db)
     sub, _ = _assign(w7_inv_db, member.id, plan.id)
-    with pytest.raises(staging.MembershipWelcomeStagingError):
-        _capture(w7_inv_db, sub.id)
+    with pytest.raises(MembershipWelcomeStagingError):
+        _capture(w7_inv_db, sub.id, send_whatsapp=True)
     inv = w7_inv_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
     assert inv.status == "pending"
     assert w7_inv_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 0
+    assert w7_inv_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+
+
+def test_missing_pdf_file_on_disk_rolls_back_and_skips_staging(
+    w7_inv_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.invoice_service import InvoiceNotFoundError
+
+    missing = str(Path(tempfile.gettempdir()) / "vyon-w7-missing-invoice-test.pdf")
+    assert not Path(missing).is_file()
+
+    monkeypatch.setattr(
+        "services.invoice_service.InvoicePdfService.render_invoice_pdf",
+        lambda self, payload: missing,  # noqa: ARG005
+    )
+    stage_mock = MagicMock()
+    monkeypatch.setattr(
+        "services.invoice_service.stage_membership_welcome_after_invoice_pdf_if_first_ever",
+        stage_mock,
+    )
+
+    plan, member = _seed_plan_member(w7_inv_db)
+    sub, _ = _assign(w7_inv_db, member.id, plan.id)
+    with pytest.raises(InvoiceNotFoundError):
+        _capture(w7_inv_db, sub.id, send_whatsapp=True)
+
+    stage_mock.assert_not_called()
+    inv = w7_inv_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
+    assert inv.status == "pending"
+    assert (inv.invoice_pdf_path or "") == ""
+    assert w7_inv_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 0
+    assert w7_inv_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
 
 
 def test_retry_after_pdf_failure_then_success_stages_once(
