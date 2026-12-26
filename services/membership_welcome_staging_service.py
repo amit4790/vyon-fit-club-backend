@@ -1,11 +1,13 @@
-"""Stage membership welcome outbox when assignment is genuinely first-ever."""
+"""Stage membership welcome outbox after invoice PDF is persisted (first-ever only)."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from models.invoice import Invoice
 from services.invoice_whatsapp_intent_service import resolve_trusted_organization_id
 from services.membership_message_classification import (
     WELCOME,
@@ -16,24 +18,39 @@ from services.membership_welcome_outbox_service import stage_membership_welcome_
 
 
 class MembershipWelcomeStagingError(Exception):
-    """Welcome staging failed; assignment transaction must roll back."""
+    """Welcome staging failed; invoice capture transaction must roll back."""
 
 
 class MembershipWelcomeStagingConfigurationError(Exception):
     """Trusted organisation UUID missing when welcome staging was required."""
 
 
-def stage_membership_welcome_on_assignment_if_first_ever(
+def stage_membership_welcome_after_invoice_pdf_if_first_ever(
     session: Session,
     *,
     member_id: int,
     subscription_id: int,
+    invoice_id: int,
 ) -> UUID | None:
     """
-    Classify membership history and stage at most one welcome outbox event per subscription.
+    Stage at most one welcome outbox event per subscription after invoice PDF is ready.
 
-    Returns the staged event_id when welcome applies, else None.
+    Call only from the successful invoice capture transaction (payment snapshot + PDF on disk).
     """
+    invoice = session.get(Invoice, invoice_id)
+    if invoice is None:
+        raise MembershipWelcomeStagingError("invoice_not_found")
+    if invoice.member_id != member_id:
+        raise MembershipWelcomeStagingError("invoice_member_mismatch")
+    if invoice.subscription_id != subscription_id:
+        raise MembershipWelcomeStagingError("invoice_subscription_mismatch")
+
+    pdf_path = (invoice.invoice_pdf_path or "").strip()
+    if not pdf_path:
+        raise MembershipWelcomeStagingError("invoice_pdf_not_ready")
+    if not Path(pdf_path).is_file():
+        raise MembershipWelcomeStagingError("invoice_pdf_file_missing")
+
     try:
         message_class = classify_membership_message_class(
             session,
