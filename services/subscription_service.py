@@ -642,15 +642,6 @@ class SubscriptionService:
                     lifecycle.link_scheduled_renewal_to_anchor(row, anchor=anchor)
             invoice.subscription_id = row.id
             self.invoice_repo.create_invoice(invoice)
-            from services.membership_welcome_staging_service import (
-                stage_membership_welcome_on_assignment_if_first_ever,
-            )
-
-            stage_membership_welcome_on_assignment_if_first_ever(
-                self.db,
-                member_id=member_id,
-                subscription_id=row.id,
-            )
             self.db.commit()
             self.db.refresh(row)
             self.db.refresh(invoice)
@@ -658,7 +649,7 @@ class SubscriptionService:
             self.db.rollback()
             raise
 
-        # Welcome WhatsApp is staged in the assignment transaction (W7 outbox); no Vyon Meta send.
+        # W7 welcome outbox is staged after invoice PDF persistence (payment capture), not at assignment.
         invoice_results = self.notifier.send_invoice_issued(
             member_name=member.full_name,
             email=member.email,

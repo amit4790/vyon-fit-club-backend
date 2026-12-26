@@ -1,7 +1,9 @@
-"""W7 — membership welcome outbox staging on assignment (not executed by agent)."""
+"""W7 — membership welcome outbox staging after invoice PDF (not executed by agent)."""
 
 from __future__ import annotations
 
+import os
+import tempfile
 from datetime import date, datetime, timezone
 from uuid import UUID
 
@@ -14,20 +16,30 @@ from business_outbox.event_types import BusinessEventType
 from business_outbox.membership_welcome_payload import validate_membership_welcome_payload
 from core.config import settings
 from database import Base
-from models import BusinessOutboxEvent, Member, MembershipPlan, MembershipSubscription
+from models import BusinessOutboxEvent, Invoice, Member, MembershipPlan, MembershipSubscription
 from services.membership_welcome_outbox_service import (
     outbox_event_id_for_membership_welcome,
     stage_membership_welcome_outbox_event,
 )
-from services.membership_welcome_staging_service import stage_membership_welcome_on_assignment_if_first_ever
+from services.membership_welcome_staging_service import (
+    stage_membership_welcome_after_invoice_pdf_if_first_ever,
+)
 
 _ORG = "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee"
 _TABLES = [
     Member.__table__,
     MembershipPlan.__table__,
     MembershipSubscription.__table__,
+    Invoice.__table__,
     BusinessOutboxEvent.__table__,
 ]
+
+
+def _stub_pdf_path() -> str:
+    fd, path = tempfile.mkstemp(suffix=".pdf")
+    os.write(fd, b"%PDF-1.4\n%%EOF\n")
+    os.close(fd)
+    return path
 
 
 @pytest.fixture()
@@ -77,14 +89,25 @@ def test_first_subscription_stages_one_welcome_event(w7_db: Session) -> None:
         tax_amount=5,
         total_amount=105,
         status="active",
-        payment_status="pending",
+        payment_status="paid",
     )
     w7_db.add(sub)
     w7_db.flush()
-    event_id = stage_membership_welcome_on_assignment_if_first_ever(
+    invoice = Invoice(
+        member_id=member.id,
+        subscription_id=sub.id,
+        amount=105,
+        original_price=105,
+        status="paid",
+        invoice_pdf_path=_stub_pdf_path(),
+    )
+    w7_db.add(invoice)
+    w7_db.flush()
+    event_id = stage_membership_welcome_after_invoice_pdf_if_first_ever(
         w7_db,
         member_id=member.id,
         subscription_id=sub.id,
+        invoice_id=invoice.id,
     )
     assert event_id is not None
     w7_db.commit()
@@ -120,15 +143,26 @@ def test_renewal_subscription_does_not_stage_welcome(w7_db: Session) -> None:
         tax_amount=5,
         total_amount=105,
         status="active",
-        payment_status="pending",
+        payment_status="paid",
     )
     w7_db.add(second)
     w7_db.flush()
+    invoice = Invoice(
+        member_id=member.id,
+        subscription_id=second.id,
+        amount=105,
+        original_price=105,
+        status="paid",
+        invoice_pdf_path=_stub_pdf_path(),
+    )
+    w7_db.add(invoice)
+    w7_db.flush()
     assert (
-        stage_membership_welcome_on_assignment_if_first_ever(
+        stage_membership_welcome_after_invoice_pdf_if_first_ever(
             w7_db,
             member_id=member.id,
             subscription_id=second.id,
+            invoice_id=invoice.id,
         )
         is None
     )
@@ -146,7 +180,7 @@ def test_duplicate_staging_same_subscription_is_idempotent(w7_db: Session) -> No
         tax_amount=5,
         total_amount=105,
         status="active",
-        payment_status="pending",
+        payment_status="paid",
     )
     w7_db.add(sub)
     w7_db.flush()

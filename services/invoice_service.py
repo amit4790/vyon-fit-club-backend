@@ -21,6 +21,9 @@ from schemas.invoice import CapturePaymentRequest, InvoiceResponse
 from services.invoice_pdf_service import InvoicePdfPayload, InvoicePdfService
 from services.notification_service import DeliveryResult, NotificationService
 from services.invoice_whatsapp_intent_service import stage_invoice_whatsapp_delivery_intent
+from services.membership_welcome_staging_service import (
+    stage_membership_welcome_after_invoice_pdf_if_first_ever,
+)
 
 
 class InvoiceNotFoundError(Exception):
@@ -315,6 +318,16 @@ class InvoiceService:
             )
 
             invoice.invoice_pdf_path = pdf_path
+            path = Path(pdf_path)
+            if not path.is_file():
+                raise InvoiceNotFoundError("Invoice PDF was not persisted")
+
+            stage_membership_welcome_after_invoice_pdf_if_first_ever(
+                self.db,
+                member_id=subscription.member_id,
+                subscription_id=subscription_id,
+                invoice_id=invoice.id,
+            )
             stage_invoice_whatsapp_delivery_intent(
                 self.db,
                 invoice_id=invoice.id,
