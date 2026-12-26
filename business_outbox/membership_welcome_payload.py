@@ -48,14 +48,17 @@ def build_membership_welcome_payload(
     member_id: int,
     idempotency_key: str,
     membership_message_class: str = MEMBERSHIP_MESSAGE_CLASS_FIRST_EVER,
+    invoice_id: int | None = None,
 ) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": PAYLOAD_SCHEMA_VERSION,
         "subscription_id": subscription_id,
         "member_id": member_id,
         "membership_message_class": membership_message_class,
         "idempotency_key": idempotency_key.strip(),
     }
+    if invoice_id is not None:
+        payload["invoice_id"] = invoice_id
     validate_membership_welcome_payload(payload)
     return payload
 
@@ -87,10 +90,13 @@ def validate_membership_welcome_payload(payload: dict[str, Any] | None) -> dict[
     if key != expected:
         raise MembershipWelcomePayloadError("idempotency_key_subscription_mismatch")
 
-    return {
+    result: dict[str, Any] = {
         "schema_version": PAYLOAD_SCHEMA_VERSION,
         "subscription_id": subscription_id,
         "member_id": member_id,
         "membership_message_class": message_class,
         "idempotency_key": key,
     }
+    if "invoice_id" in payload:
+        result["invoice_id"] = _positive_int("invoice_id", payload["invoice_id"])
+    return result
