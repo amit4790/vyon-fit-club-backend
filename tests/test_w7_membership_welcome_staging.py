@@ -13,11 +13,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from business_outbox.event_types import BusinessEventType
-from business_outbox.writer import BusinessOutboxConflictError
+from business_outbox.writer import BusinessOutboxConflictError, BusinessOutboxWriter
 from business_outbox.membership_welcome_payload import validate_membership_welcome_payload
 from core.config import settings
 from database import Base
 from models import BusinessOutboxEvent, Invoice, Member, MembershipPlan, MembershipSubscription
+import services.membership_welcome_outbox_service as membership_welcome_outbox_service
 from services.membership_welcome_outbox_service import (
     outbox_event_id_for_membership_welcome,
     stage_membership_welcome_outbox_event,
@@ -275,3 +276,122 @@ def test_restaging_welcome_incompatible_member_raises_conflict(w7_db: Session) -
             member_id=other.id,
             subscription_id=sub.id,
         )
+
+
+def _subscription_row(db: Session, member: Member, plan: MembershipPlan) -> MembershipSubscription:
+    sub = MembershipSubscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        end_date=date.today(),
+        base_price=100,
+        tax_percent=5,
+        tax_amount=5,
+        total_amount=105,
+        status="active",
+        payment_status="paid",
+    )
+    db.add(sub)
+    db.flush()
+    return sub
+
+
+def test_outbox_writer_conflict_recovery_ignores_occurred_at_mismatch(
+    w7_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-insert miss + writer strict envelope match failure still replays logically same welcome."""
+    member, plan = _seed_member_plan(w7_db)
+    sub = _subscription_row(w7_db, member, plan)
+    org_uuid = UUID(_ORG)
+    t1 = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+    t2 = datetime(2025, 9, 1, 18, 30, tzinfo=timezone.utc)
+    event_id = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=t1,
+    )
+    w7_db.commit()
+
+    real_lookup = membership_welcome_outbox_service._lookup_welcome_outbox_by_event_id
+    lookup_calls = {"n": 0}
+
+    def _miss_preinsert_lookup_once(session: Session, eid: UUID) -> BusinessOutboxEvent | None:
+        lookup_calls["n"] += 1
+        if lookup_calls["n"] == 1:
+            return None
+        return real_lookup(session, eid)
+
+    monkeypatch.setattr(
+        membership_welcome_outbox_service,
+        "_lookup_welcome_outbox_by_event_id",
+        _miss_preinsert_lookup_once,
+    )
+
+    replay_id = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=t2,
+    )
+    assert replay_id == event_id
+    assert w7_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+
+
+def test_simulated_concurrent_insert_unique_violation_recovers(
+    w7_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Miss pre-insert and writer pre-insert lookups; duplicate flush reproduces writer conflict recovery."""
+    member, plan = _seed_member_plan(w7_db)
+    sub = _subscription_row(w7_db, member, plan)
+    org_uuid = UUID(_ORG)
+    t1 = datetime(2025, 2, 1, tzinfo=timezone.utc)
+    t2 = datetime(2025, 10, 1, tzinfo=timezone.utc)
+    event_id = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=t1,
+    )
+    w7_db.commit()
+
+    real_welcome_lookup = membership_welcome_outbox_service._lookup_welcome_outbox_by_event_id
+    welcome_calls = {"n": 0}
+
+    def _welcome_lookup_miss_once(session: Session, eid: UUID) -> BusinessOutboxEvent | None:
+        welcome_calls["n"] += 1
+        if welcome_calls["n"] == 1:
+            return None
+        return real_welcome_lookup(session, eid)
+
+    monkeypatch.setattr(
+        membership_welcome_outbox_service,
+        "_lookup_welcome_outbox_by_event_id",
+        _welcome_lookup_miss_once,
+    )
+
+    real_writer_lookup = BusinessOutboxWriter._lookup_row_by_event_id
+    writer_calls = {"n": 0}
+
+    def _writer_lookup_miss_once(self: BusinessOutboxWriter, eid: UUID) -> BusinessOutboxEvent | None:
+        writer_calls["n"] += 1
+        if writer_calls["n"] == 1:
+            return None
+        return real_writer_lookup(self, eid)
+
+    monkeypatch.setattr(BusinessOutboxWriter, "_lookup_row_by_event_id", _writer_lookup_miss_once)
+
+    replay_id = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=t2,
+    )
+    assert replay_id == event_id
+    assert w7_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
