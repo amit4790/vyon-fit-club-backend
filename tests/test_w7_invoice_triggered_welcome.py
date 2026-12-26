@@ -5,7 +5,7 @@ from __future__ import annotations
 import tempfile
 from datetime import date
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import create_engine, func, select
@@ -232,12 +232,14 @@ def test_welcome_staging_failure_rolls_back_payment_capture(
 
 def test_missing_pdf_file_on_disk_rolls_back_and_skips_staging(
     w7_inv_db: Session,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from services.invoice_service import InvoiceNotFoundError
 
-    missing = str(Path(tempfile.gettempdir()) / "vyon-w7-missing-invoice-test.pdf")
-    assert not Path(missing).is_file()
+    missing_path = tmp_path / "missing-invoice.pdf"
+    assert not missing_path.exists()
+    missing = str(missing_path)
 
     monkeypatch.setattr(
         "services.invoice_service.InvoicePdfService.render_invoice_pdf",
