@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from business_outbox.event_types import BusinessEventType
+from business_outbox.writer import BusinessOutboxConflictError
 from business_outbox.membership_welcome_payload import validate_membership_welcome_payload
 from core.config import settings
 from database import Base
@@ -204,3 +205,73 @@ def test_duplicate_staging_same_subscription_is_idempotent(w7_db: Session) -> No
     assert e1 == e2 == outbox_event_id_for_membership_welcome(key)
     w7_db.commit()
     assert w7_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+
+
+def test_restaging_welcome_different_occurred_at_is_idempotent(w7_db: Session) -> None:
+    member, plan = _seed_member_plan(w7_db)
+    sub = MembershipSubscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        end_date=date.today(),
+        base_price=100,
+        tax_percent=5,
+        tax_amount=5,
+        total_amount=105,
+        status="active",
+        payment_status="paid",
+    )
+    w7_db.add(sub)
+    w7_db.flush()
+    org_uuid = UUID(_ORG)
+    e1 = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=datetime(2025, 1, 1, tzinfo=timezone.utc),
+    )
+    e2 = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=datetime(2025, 7, 1, tzinfo=timezone.utc),
+    )
+    assert e1 == e2
+    assert w7_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+
+
+def test_restaging_welcome_incompatible_member_raises_conflict(w7_db: Session) -> None:
+    member, plan = _seed_member_plan(w7_db)
+    other = Member(full_name="Other", mobile_number="9500000888", joined_at=date.today(), status="active")
+    w7_db.add(other)
+    w7_db.flush()
+    sub = MembershipSubscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        end_date=date.today(),
+        base_price=100,
+        tax_percent=5,
+        tax_amount=5,
+        total_amount=105,
+        status="active",
+        payment_status="paid",
+    )
+    w7_db.add(sub)
+    w7_db.flush()
+    org_uuid = UUID(_ORG)
+    stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+    )
+    with pytest.raises(BusinessOutboxConflictError):
+        stage_membership_welcome_outbox_event(
+            w7_db,
+            organization_id=org_uuid,
+            member_id=other.id,
+            subscription_id=sub.id,
+        )

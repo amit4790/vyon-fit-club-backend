@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from business_outbox.envelope import BUSINESS_SYSTEM_VYON, SCHEMA_VERSION, BusinessEventEnvelope
+from models.business_outbox_event import BusinessOutboxEvent
 from business_outbox.event_types import BusinessEventType
 from business_outbox.membership_welcome_payload import (
     build_membership_welcome_payload,
     membership_welcome_idempotency_key,
 )
-from business_outbox.writer import BusinessOutboxWriter
+from business_outbox.writer import BusinessOutboxConflictError, BusinessOutboxWriter
 
 AGGREGATE_TYPE_SUBSCRIPTION = "membership_subscription"
 ORG_TIMEZONE = "Asia/Kolkata"
@@ -21,6 +24,28 @@ ORG_TIMEZONE = "Asia/Kolkata"
 
 def outbox_event_id_for_membership_welcome(idempotency_key: str) -> UUID:
     return uuid5(NAMESPACE_URL, f"vyon:outbox:membership-welcome:{idempotency_key.strip()}")
+
+
+def _assert_existing_membership_welcome_replayable(
+    existing: BusinessOutboxEvent,
+    *,
+    organization_id: UUID,
+    subscription_id: int,
+    payload: dict[str, Any],
+) -> None:
+    """Allow idempotent replay (e.g. duplicate capture); reject true event_id collisions."""
+    if existing.event_type != BusinessEventType.MEMBERSHIP_WELCOME_REQUESTED.value:
+        raise BusinessOutboxConflictError("outbox_event_id_conflict")
+    if existing.organization_id != organization_id:
+        raise BusinessOutboxConflictError("outbox_event_id_conflict")
+    if existing.business_system != BUSINESS_SYSTEM_VYON:
+        raise BusinessOutboxConflictError("outbox_event_id_conflict")
+    if existing.aggregate_type != AGGREGATE_TYPE_SUBSCRIPTION:
+        raise BusinessOutboxConflictError("outbox_event_id_conflict")
+    if existing.aggregate_id != str(subscription_id):
+        raise BusinessOutboxConflictError("outbox_event_id_conflict")
+    if existing.payload != payload:
+        raise BusinessOutboxConflictError("outbox_event_id_conflict")
 
 
 def stage_membership_welcome_outbox_event(
@@ -32,12 +57,23 @@ def stage_membership_welcome_outbox_event(
     occurred_at: datetime | None = None,
 ) -> UUID:
     idempotency_key = membership_welcome_idempotency_key(subscription_id)
+    event_id = outbox_event_id_for_membership_welcome(idempotency_key)
     payload = build_membership_welcome_payload(
         subscription_id=subscription_id,
         member_id=member_id,
         idempotency_key=idempotency_key,
     )
-    event_id = outbox_event_id_for_membership_welcome(idempotency_key)
+    existing = session.execute(
+        select(BusinessOutboxEvent).where(BusinessOutboxEvent.event_id == event_id)
+    ).scalar_one_or_none()
+    if existing is not None:
+        _assert_existing_membership_welcome_replayable(
+            existing,
+            organization_id=organization_id,
+            subscription_id=subscription_id,
+            payload=payload,
+        )
+        return existing.event_id
     when = occurred_at or datetime.now(timezone.utc)
     if when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
