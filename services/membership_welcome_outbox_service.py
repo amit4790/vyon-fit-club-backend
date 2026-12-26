@@ -35,6 +35,7 @@ def _lookup_welcome_outbox_by_event_id(session: Session, event_id: UUID) -> Busi
 def _assert_existing_membership_welcome_replayable(
     existing: BusinessOutboxEvent,
     *,
+    event_id: UUID,
     organization_id: UUID,
     subscription_id: int,
     payload: dict[str, Any],
@@ -51,6 +52,12 @@ def _assert_existing_membership_welcome_replayable(
     if existing.aggregate_type != AGGREGATE_TYPE_SUBSCRIPTION:
         raise BusinessOutboxConflictError("outbox_event_id_conflict")
     if existing.aggregate_id != str(subscription_id):
+        raise BusinessOutboxConflictError("outbox_event_id_conflict")
+    if existing.organization_timezone != ORG_TIMEZONE:
+        raise BusinessOutboxConflictError("outbox_event_id_conflict")
+    if existing.correlation_id != event_id:
+        raise BusinessOutboxConflictError("outbox_event_id_conflict")
+    if existing.causation_id is not None:
         raise BusinessOutboxConflictError("outbox_event_id_conflict")
     if existing.payload != payload:
         raise BusinessOutboxConflictError("outbox_event_id_conflict")
@@ -70,6 +77,7 @@ def _recover_membership_welcome_after_outbox_conflict(
         raise BusinessOutboxConflictError("outbox_event_id_conflict")
     _assert_existing_membership_welcome_replayable(
         existing,
+        event_id=event_id,
         organization_id=organization_id,
         subscription_id=subscription_id,
         payload=payload,
@@ -96,6 +104,7 @@ def stage_membership_welcome_outbox_event(
     if existing is not None:
         _assert_existing_membership_welcome_replayable(
             existing,
+            event_id=event_id,
             organization_id=organization_id,
             subscription_id=subscription_id,
             payload=payload,

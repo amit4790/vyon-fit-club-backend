@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from datetime import date, datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import create_engine, func, select
@@ -394,4 +394,80 @@ def test_simulated_concurrent_insert_unique_violation_recovers(
         occurred_at=t2,
     )
     assert replay_id == event_id
+    assert w7_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+
+
+def test_replay_rejects_incompatible_correlation_id(w7_db: Session) -> None:
+    member, plan = _seed_member_plan(w7_db)
+    sub = _subscription_row(w7_db, member, plan)
+    org_uuid = UUID(_ORG)
+    stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=datetime(2025, 3, 1, tzinfo=timezone.utc),
+    )
+    row = w7_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    row.correlation_id = uuid4()
+    w7_db.flush()
+    with pytest.raises(BusinessOutboxConflictError):
+        stage_membership_welcome_outbox_event(
+            w7_db,
+            organization_id=org_uuid,
+            member_id=member.id,
+            subscription_id=sub.id,
+            occurred_at=datetime(2025, 11, 1, tzinfo=timezone.utc),
+        )
+
+
+def test_replay_rejects_non_null_causation_id(w7_db: Session) -> None:
+    member, plan = _seed_member_plan(w7_db)
+    sub = _subscription_row(w7_db, member, plan)
+    org_uuid = UUID(_ORG)
+    stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=datetime(2025, 4, 1, tzinfo=timezone.utc),
+    )
+    row = w7_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    row.causation_id = uuid4()
+    w7_db.flush()
+    with pytest.raises(BusinessOutboxConflictError):
+        stage_membership_welcome_outbox_event(
+            w7_db,
+            organization_id=org_uuid,
+            member_id=member.id,
+            subscription_id=sub.id,
+            occurred_at=datetime(2025, 12, 1, tzinfo=timezone.utc),
+        )
+
+
+def test_replay_accepts_different_occurred_at_when_metadata_matches(w7_db: Session) -> None:
+    member, plan = _seed_member_plan(w7_db)
+    sub = _subscription_row(w7_db, member, plan)
+    org_uuid = UUID(_ORG)
+    first_at = datetime(2025, 5, 1, 8, 0, tzinfo=timezone.utc)
+    second_at = datetime(2026, 1, 15, 20, 45, tzinfo=timezone.utc)
+    event_id = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=first_at,
+    )
+    row = w7_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    stored_occurred_at = row.occurred_at
+    replay_id = stage_membership_welcome_outbox_event(
+        w7_db,
+        organization_id=org_uuid,
+        member_id=member.id,
+        subscription_id=sub.id,
+        occurred_at=second_at,
+    )
+    assert replay_id == event_id
+    w7_db.refresh(row)
+    assert row.occurred_at == stored_occurred_at
     assert w7_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
