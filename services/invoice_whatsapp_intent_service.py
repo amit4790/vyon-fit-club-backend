@@ -248,6 +248,8 @@ def stage_invoice_whatsapp_delivery_intent(
                 allow_initial_outbox=False,
             )
 
+        _member_phone_e164_for_staging(session, member_id)
+
         row = InvoiceWhatsappDeliveryIntent(
             organization_id=organization_id,
             invoice_id=invoice_id,

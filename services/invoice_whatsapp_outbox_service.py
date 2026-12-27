@@ -92,10 +92,8 @@ def stage_invoice_whatsapp_intent_outbox_event(
     replay_payload: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> UUID:
-    if intent.created_at is None:
-        session.refresh(intent, attribute_names=["created_at"])
-    occurred = _occurred_at_for_intent_outbox(intent, now=now)
     idempotency_key = intent.idempotency_key
+    existing_row = lookup_invoice_whatsapp_intent_outbox_event(session, idempotency_key)
 
     if replay_payload is not None:
         payload = _assert_replay_payload_matches_intent(
@@ -103,7 +101,21 @@ def stage_invoice_whatsapp_intent_outbox_event(
             intent=intent,
             subscription_id=subscription_id,
         )
+        if existing_row is None:
+            raise InvoiceWhatsappOutboxStagingError("replay_outbox_row_missing")
+        occurred = existing_row.occurred_at
+        organization_timezone = existing_row.organization_timezone or ORG_TIMEZONE
+        correlation_id = existing_row.correlation_id or outbox_event_id_for_idempotency_key(
+            idempotency_key
+        )
+        aggregate_id = existing_row.aggregate_id
     else:
+        if intent.created_at is None:
+            session.refresh(intent, attribute_names=["created_at"])
+        occurred = _occurred_at_for_intent_outbox(intent, now=now)
+        organization_timezone = ORG_TIMEZONE
+        correlation_id = outbox_event_id_for_idempotency_key(idempotency_key)
+        aggregate_id = str(intent.id)
         if not phone_e164:
             raise InvoiceWhatsappOutboxStagingError("phone_e164_required_for_initial_staging")
         payload = build_invoice_whatsapp_intent_payload(
@@ -124,10 +136,10 @@ def stage_invoice_whatsapp_intent_outbox_event(
         organization_id=intent.organization_id,
         business_system=BUSINESS_SYSTEM_VYON,
         aggregate_type=AGGREGATE_TYPE_INTENT,
-        aggregate_id=str(intent.id),
+        aggregate_id=aggregate_id,
         occurred_at=occurred,
-        organization_timezone=ORG_TIMEZONE,
-        correlation_id=outbox_event_id_for_idempotency_key(idempotency_key),
+        organization_timezone=organization_timezone,
+        correlation_id=correlation_id,
         payload=payload,
     )
     return BusinessOutboxWriter(session).stage(envelope)
