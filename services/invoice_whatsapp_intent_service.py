@@ -15,6 +15,8 @@ from models.invoice import Invoice
 from models.invoice_whatsapp_delivery_intent import InvoiceWhatsappDeliveryIntent
 from services.invoice_whatsapp_outbox_service import stage_invoice_whatsapp_intent_outbox_event
 from services.membership_message_classification import (
+    RENEWAL,
+    WELCOME,
     MembershipMessageClassificationError,
     classify_membership_message_class,
 )
@@ -27,7 +29,7 @@ UQ_INVOICE_WHATSAPP_INTENTS_IDEMPOTENCY = "uq_invoice_whatsapp_intents_idempoten
 
 
 class InvoiceWhatsappIntentConfigurationError(Exception):
-    """Trusted AsyncBiz organisation UUID is missing or invalid when staging was requested."""
+    """Trusted AsyncBiz organisation UUID is missing or invalid when staging is required."""
 
 
 class InvoiceWhatsappIntentError(Exception):
@@ -141,7 +143,7 @@ def resolve_trusted_organization_id() -> UUID:
     raw = (settings.gms_vyon_organization_id or "").strip()
     if not raw:
         raise InvoiceWhatsappIntentConfigurationError(
-            "GMS_VYON_ORGANIZATION_ID is required when send_invoice_on_whatsapp is enabled"
+            "GMS_VYON_ORGANIZATION_ID is required for invoice WhatsApp intent staging"
         )
     try:
         return UUID(raw)
@@ -149,6 +151,17 @@ def resolve_trusted_organization_id() -> UUID:
         raise InvoiceWhatsappIntentConfigurationError(
             "GMS_VYON_ORGANIZATION_ID must be a valid UUID"
         ) from exc
+
+
+def _should_stage_intent_for_class(
+    membership_message_class: str,
+    *,
+    send_invoice_on_whatsapp: bool,
+) -> bool:
+    """Checkbox opt-in applies equally to welcome and renewal; class only selects message type."""
+    if membership_message_class not in (WELCOME, RENEWAL):
+        return False
+    return bool(send_invoice_on_whatsapp)
 
 
 def stage_invoice_whatsapp_delivery_intent(
@@ -160,7 +173,23 @@ def stage_invoice_whatsapp_delivery_intent(
     send_invoice_on_whatsapp: bool,
     now: datetime | None = None,
 ) -> InvoiceWhatsappDeliveryIntent | None:
-    if not send_invoice_on_whatsapp:
+    invoice = _load_invoice_or_error(session, invoice_id)
+    if invoice.member_id != member_id or invoice.subscription_id != subscription_id:
+        raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
+
+    try:
+        membership_message_class = classify_membership_message_class(
+            session,
+            member_id=member_id,
+            subscription_id=subscription_id,
+        )
+    except MembershipMessageClassificationError as exc:
+        raise InvoiceWhatsappIntentError(str(exc)) from exc
+
+    if not _should_stage_intent_for_class(
+        membership_message_class,
+        send_invoice_on_whatsapp=send_invoice_on_whatsapp,
+    ):
         return None
 
     organization_id = resolve_trusted_organization_id()
@@ -180,19 +209,6 @@ def stage_invoice_whatsapp_delivery_intent(
             return _finalize_staged_intent(
                 session, existing, subscription_id=subscription_id, now=now
             )
-
-        invoice = _load_invoice_or_error(session, invoice_id)
-        if invoice.member_id != member_id or invoice.subscription_id != subscription_id:
-            raise InvoiceWhatsappIntentError("invoice_whatsapp_intent_association_mismatch")
-
-        try:
-            membership_message_class = classify_membership_message_class(
-                session,
-                member_id=member_id,
-                subscription_id=subscription_id,
-            )
-        except MembershipMessageClassificationError as exc:
-            raise InvoiceWhatsappIntentError(str(exc)) from exc
 
         row = InvoiceWhatsappDeliveryIntent(
             organization_id=organization_id,
