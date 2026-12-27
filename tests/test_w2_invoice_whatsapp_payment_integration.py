@@ -231,6 +231,52 @@ def test_http_capture_with_flag_stages_intent(admin_client: TestClient, payment_
     assert staged_payload["consent_provenance"] == "vyon_payment_capture_checkbox"
 
 
+def test_http_duplicate_capture_preserves_v2_payload_when_phone_changes(
+    admin_client: TestClient,
+    payment_db: Session,
+) -> None:
+    plan = _seed_plan(payment_db)
+    member = _seed_member(payment_db, "9876543210")
+    sub, _ = SubscriptionService(payment_db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        assignment_intent=ASSIGNMENT_INTENT_NEW,
+    )
+    body = _payment_body(send_invoice_on_whatsapp=True)
+    assert admin_client.post(
+        f"/api/admin/subscriptions/{sub.id}/payment",
+        json=body,
+        headers=_auth_headers(),
+    ).status_code == 200
+    first_row = payment_db.execute(
+        select(BusinessOutboxEvent).where(
+            BusinessOutboxEvent.event_type == BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED.value
+        )
+    ).scalar_one()
+    first_payload = dict(first_row.payload)
+    assert validate_invoice_whatsapp_intent_payload(first_payload)["phone_e164"] == "+919876543210"
+    member = payment_db.get(Member, member.id)
+    assert member is not None
+    member.mobile_number = "9123456789"
+    payment_db.commit()
+    assert admin_client.post(
+        f"/api/admin/subscriptions/{sub.id}/payment",
+        json=body,
+        headers=_auth_headers(),
+    ).status_code == 200
+    assert _outbox_event_count(payment_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 1
+    second_payload = dict(
+        payment_db.execute(
+            select(BusinessOutboxEvent).where(
+                BusinessOutboxEvent.event_type == BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED.value
+            )
+        ).scalar_one().payload
+    )
+    assert second_payload == first_payload
+    assert validate_invoice_whatsapp_intent_payload(second_payload)["phone_e164"] == "+919876543210"
+
+
 def test_http_capture_missing_org_config_returns_503_and_rolls_back_invoice(
     monkeypatch: pytest.MonkeyPatch,
     admin_client: TestClient,

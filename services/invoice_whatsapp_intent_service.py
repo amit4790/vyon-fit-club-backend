@@ -11,10 +11,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from core.config import settings
+from core.phone_e164 import normalize_phone_e164
 from models.invoice import Invoice
 from models.invoice_whatsapp_delivery_intent import InvoiceWhatsappDeliveryIntent
 from models.member import Member
-from services.invoice_whatsapp_outbox_service import stage_invoice_whatsapp_intent_outbox_event
+from services.invoice_whatsapp_outbox_service import (
+    lookup_invoice_whatsapp_intent_outbox_event,
+    stage_invoice_whatsapp_intent_outbox_event,
+)
 from services.membership_message_classification import (
     RENEWAL,
     WELCOME,
@@ -123,21 +127,19 @@ def _validate_payment_context(
 
 
 def _member_phone_e164_for_staging(session: Session, member_id: int) -> str:
+    """GMS trusted-source parity: mobile_number when populated, else phone; shared normalizer."""
     member = session.get(Member, member_id)
     if member is None:
         raise InvoiceWhatsappIntentError("member_not_found_for_intent")
-    raw = (member.mobile_number or "").strip()
-    if not raw.startswith("+"):
-        digits = "".join(ch for ch in raw if ch.isdigit())
-        if len(digits) == 10:
-            raw = f"+91{digits}"
-        elif len(digits) >= 11:
-            raw = f"+{digits}"
-        else:
-            raise InvoiceWhatsappIntentError("member_phone_invalid_for_intent")
-    if len(raw) < 8 or len(raw) > 16:
+    mobile = (member.mobile_number or "").strip()
+    phone = (member.phone or "").strip()
+    raw = mobile if mobile else phone
+    if not raw:
         raise InvoiceWhatsappIntentError("member_phone_invalid_for_intent")
-    return raw
+    normalized = normalize_phone_e164(raw)
+    if not normalized.ok or normalized.value is None:
+        raise InvoiceWhatsappIntentError("member_phone_invalid_for_intent")
+    return normalized.value
 
 
 def _finalize_staged_intent(
@@ -146,9 +148,22 @@ def _finalize_staged_intent(
     *,
     subscription_id: int,
     now: datetime | None,
+    allow_initial_outbox: bool,
 ) -> InvoiceWhatsappDeliveryIntent:
     session.refresh(intent, attribute_names=["created_at"])
     authoritative_subscription_id = subscription_id
+    existing_outbox = lookup_invoice_whatsapp_intent_outbox_event(session, intent.idempotency_key)
+    if existing_outbox is not None and existing_outbox.payload is not None:
+        stage_invoice_whatsapp_intent_outbox_event(
+            session,
+            intent=intent,
+            subscription_id=authoritative_subscription_id,
+            replay_payload=dict(existing_outbox.payload),
+            now=now,
+        )
+        return intent
+    if not allow_initial_outbox:
+        raise InvoiceWhatsappIntentError("invoice_whatsapp_outbox_missing_for_intent")
     phone_e164 = _member_phone_e164_for_staging(session, intent.member_id)
     stage_invoice_whatsapp_intent_outbox_event(
         session,
@@ -228,7 +243,11 @@ def stage_invoice_whatsapp_delivery_intent(
                 intent=existing,
             )
             return _finalize_staged_intent(
-                session, existing, subscription_id=subscription_id, now=now
+                session,
+                existing,
+                subscription_id=subscription_id,
+                now=now,
+                allow_initial_outbox=False,
             )
 
         row = InvoiceWhatsappDeliveryIntent(
@@ -261,6 +280,16 @@ def stage_invoice_whatsapp_delivery_intent(
                 intent=recovered,
             )
             return _finalize_staged_intent(
-                session, recovered, subscription_id=subscription_id, now=now
+                session,
+                recovered,
+                subscription_id=subscription_id,
+                now=now,
+                allow_initial_outbox=False,
             )
-        return _finalize_staged_intent(session, row, subscription_id=subscription_id, now=now)
+        return _finalize_staged_intent(
+            session,
+            row,
+            subscription_id=subscription_id,
+            now=now,
+            allow_initial_outbox=True,
+        )

@@ -3,23 +3,68 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from business_outbox.envelope import SCHEMA_VERSION, BUSINESS_SYSTEM_VYON, BusinessEventEnvelope
 from business_outbox.event_types import BusinessEventType
-from business_outbox.invoice_whatsapp_intent_payload import build_invoice_whatsapp_intent_payload
+from business_outbox.invoice_whatsapp_intent_payload import (
+    PAYLOAD_SCHEMA_VERSION_V2,
+    build_invoice_whatsapp_intent_payload,
+    validate_invoice_whatsapp_intent_payload,
+)
 from business_outbox.writer import BusinessOutboxWriter
+from models.business_outbox_event import BusinessOutboxEvent
 from models.invoice_whatsapp_delivery_intent import InvoiceWhatsappDeliveryIntent
 
 AGGREGATE_TYPE_INTENT = "invoice_whatsapp_delivery_intent"
 ORG_TIMEZONE = "Asia/Kolkata"
 
 
+class InvoiceWhatsappOutboxStagingError(ValueError):
+    """Outbox staging payload does not match the durable intent."""
+
+
 def outbox_event_id_for_idempotency_key(idempotency_key: str) -> UUID:
     """Deterministic event UUID for at-least-once delivery without duplicate business effects."""
     return uuid5(NAMESPACE_URL, f"vyon:outbox:invoice-whatsapp:{idempotency_key.strip()}")
+
+
+def lookup_invoice_whatsapp_intent_outbox_event(
+    session: Session,
+    idempotency_key: str,
+) -> BusinessOutboxEvent | None:
+    event_id = outbox_event_id_for_idempotency_key(idempotency_key)
+    return session.execute(
+        select(BusinessOutboxEvent).where(
+            BusinessOutboxEvent.event_id == event_id,
+            BusinessOutboxEvent.event_type == BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED.value,
+        )
+    ).scalar_one_or_none()
+
+
+def _assert_replay_payload_matches_intent(
+    payload: dict[str, Any],
+    *,
+    intent: InvoiceWhatsappDeliveryIntent,
+    subscription_id: int,
+) -> dict[str, Any]:
+    validated = validate_invoice_whatsapp_intent_payload(payload)
+    if validated["intent_id"] != intent.id:
+        raise InvoiceWhatsappOutboxStagingError("replay_payload_intent_mismatch")
+    if validated["invoice_id"] != intent.invoice_id:
+        raise InvoiceWhatsappOutboxStagingError("replay_payload_invoice_mismatch")
+    if validated["subscription_id"] != subscription_id:
+        raise InvoiceWhatsappOutboxStagingError("replay_payload_subscription_mismatch")
+    if validated["idempotency_key"] != intent.idempotency_key:
+        raise InvoiceWhatsappOutboxStagingError("replay_payload_idempotency_mismatch")
+    if validated["schema_version"] == PAYLOAD_SCHEMA_VERSION_V2:
+        if validated["member_id"] != intent.member_id:
+            raise InvoiceWhatsappOutboxStagingError("replay_payload_member_mismatch")
+    return validated
 
 
 def _occurred_at_for_intent_outbox(
@@ -41,23 +86,35 @@ def stage_invoice_whatsapp_intent_outbox_event(
     *,
     intent: InvoiceWhatsappDeliveryIntent,
     subscription_id: int,
-    phone_e164: str,
+    phone_e164: str | None = None,
+    replay_payload: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> UUID:
     if intent.created_at is None:
         session.refresh(intent, attribute_names=["created_at"])
     occurred = _occurred_at_for_intent_outbox(intent, now=now)
     idempotency_key = intent.idempotency_key
-    payload = build_invoice_whatsapp_intent_payload(
-        intent_id=intent.id,
-        invoice_id=intent.invoice_id,
-        subscription_id=subscription_id,
-        member_id=intent.member_id,
-        phone_e164=phone_e164,
-        idempotency_key=idempotency_key,
-        membership_message_class=intent.membership_message_class,
-        invoice_whatsapp_opt_in=True,
-    )
+
+    if replay_payload is not None:
+        payload = _assert_replay_payload_matches_intent(
+            replay_payload,
+            intent=intent,
+            subscription_id=subscription_id,
+        )
+    else:
+        if not phone_e164:
+            raise InvoiceWhatsappOutboxStagingError("phone_e164_required_for_initial_staging")
+        payload = build_invoice_whatsapp_intent_payload(
+            intent_id=intent.id,
+            invoice_id=intent.invoice_id,
+            subscription_id=subscription_id,
+            member_id=intent.member_id,
+            phone_e164=phone_e164,
+            idempotency_key=idempotency_key,
+            membership_message_class=intent.membership_message_class,
+            invoice_whatsapp_opt_in=True,
+        )
+
     envelope = BusinessEventEnvelope(
         event_id=outbox_event_id_for_idempotency_key(idempotency_key),
         event_type=BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED,

@@ -9,6 +9,7 @@ from business_outbox.invoice_whatsapp_intent_payload import (
     build_invoice_whatsapp_intent_payload,
     validate_invoice_whatsapp_intent_payload,
 )
+from core.phone_e164 import normalize_phone_e164
 
 
 def test_build_v2_payload_includes_consent_evidence() -> None:
@@ -149,3 +150,15 @@ def test_gms_parity_required_v2_fields_present() -> None:
         assert key in payload
     validated = validate_invoice_whatsapp_intent_payload(payload)
     assert validated["consent_provenance"] == "vyon_payment_capture_checkbox"
+
+
+def test_phone_normalizer_indian_mobile_valid() -> None:
+    assert normalize_phone_e164("9876543210").value == "+919876543210"
+
+
+def test_phone_normalizer_indian_mobile_invalid_leading_digit() -> None:
+    assert not normalize_phone_e164("5123456789").ok
+
+
+def test_phone_normalizer_explicit_e164() -> None:
+    assert normalize_phone_e164("+14155552671").value == "+14155552671"
