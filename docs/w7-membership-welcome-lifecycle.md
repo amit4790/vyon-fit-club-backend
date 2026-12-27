@@ -16,8 +16,8 @@ GMS consumes the event for **member projection / audit only** (Phase 2). Outboun
 
 ```
 Member → Assign subscription (pending invoice, no W7)
-      → Capture payment → PDF on disk → W7 outbox (if welcome) + W2 welcome intent (always on first-ever) → commit
-      → GMS: W7 → projection refresh (skip send) ; W2/W6 → one Broadcast message per invoice
+      → Capture payment → PDF on disk → W7 outbox (if welcome) + optional W2 intent (checkbox opt-in) → commit
+      → GMS: W7 → projection refresh (skip send) ; W2/W6 → one Broadcast message per opted-in intent
 ```
 
 ## Idempotency

@@ -14,6 +14,7 @@ from app import app
 from core.config import settings
 from core.membership_lifecycle import ASSIGNMENT_INTENT_NEW
 from database import Base, get_db
+from business_outbox.event_types import BusinessEventType
 from models import BusinessOutboxEvent, InvoiceWhatsappDeliveryIntent
 from services.subscription_service import SubscriptionService
 from tests.test_w2_invoice_whatsapp_payment_integration import (
@@ -79,7 +80,7 @@ def _assign_sub(db: Session):
     )
 
 
-def test_capture_whatsapp_disabled_stages_welcome_intent_and_w7_outbox(client: TestClient, payment_db: Session) -> None:
+def test_capture_whatsapp_disabled_no_intent_only_w7_outbox(client: TestClient, payment_db: Session) -> None:
     sub, _ = _assign_sub(payment_db)
     res = client.post(
         f"/api/admin/subscriptions/{sub.id}/payment",
@@ -87,9 +88,23 @@ def test_capture_whatsapp_disabled_stages_welcome_intent_and_w7_outbox(client: T
         headers=_auth_headers(),
     )
     assert res.status_code == 200
-    assert payment_db.scalar(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)) == 1
-    # W7 membership welcome + invoice intent outbox (Phase 2 auto welcome intent).
-    assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 2
+    assert payment_db.scalar(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)) == 0
+    assert (
+        payment_db.scalar(
+            select(func.count())
+            .select_from(BusinessOutboxEvent)
+            .where(BusinessOutboxEvent.event_type == BusinessEventType.MEMBERSHIP_WELCOME_REQUESTED.value)
+        )
+        == 1
+    )
+    assert (
+        payment_db.scalar(
+            select(func.count())
+            .select_from(BusinessOutboxEvent)
+            .where(BusinessOutboxEvent.event_type == BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED.value)
+        )
+        == 0
+    )
 
 
 def test_capture_whatsapp_enabled_stages_intent_and_outbox(client: TestClient, payment_db: Session) -> None:

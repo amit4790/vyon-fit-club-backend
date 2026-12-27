@@ -35,10 +35,19 @@ from services.invoice_whatsapp_intent_service import (
     resolve_trusted_organization_id,
     stage_invoice_whatsapp_delivery_intent,
 )
+from business_outbox.event_types import BusinessEventType
 from services.membership_message_classification import RENEWAL, WELCOME, classify_membership_message_class
 from services.subscription_service import SubscriptionService
 
 _ORG_UUID = "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee"
+
+
+def _outbox_event_count(db: Session, event_type: BusinessEventType) -> int:
+    return db.execute(
+        select(func.count())
+        .select_from(BusinessOutboxEvent)
+        .where(BusinessOutboxEvent.event_type == event_type.value)
+    ).scalar_one()
 
 _PAYMENT_TABLES = [
     User.__table__,
@@ -155,19 +164,19 @@ def test_send_invoice_on_whatsapp_defaults_false(w2_db: Session) -> None:
     assert payload.send_invoice_on_whatsapp is False
 
 
-def test_explicit_false_still_stages_welcome_intent_on_first_ever(w2_db: Session) -> None:
+def test_explicit_false_creates_no_intent(w2_db: Session) -> None:
     plan, member = _plan(w2_db), _member(w2_db, "9100000002")
     sub, _ = _subscription(w2_db, member, plan)
     _capture(w2_db, sub.id, send_invoice_on_whatsapp=False)
-    intent = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
-    assert intent.membership_message_class == WELCOME
-    assert intent.idempotency_key == invoice_whatsapp_idempotency_key(intent.invoice_id)
+    assert w2_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    assert _outbox_event_count(w2_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 0
 
 
 def test_true_stages_single_intent(w2_db: Session) -> None:
     plan, member = _plan(w2_db), _member(w2_db, "9100000003")
     sub, _ = _subscription(w2_db, member, plan)
     _capture(w2_db, sub.id, send_invoice_on_whatsapp=True)
+    assert _outbox_event_count(w2_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 1
     row = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
     invoice = w2_db.execute(select(Invoice).where(Invoice.subscription_id == sub.id)).scalar_one()
     assert row.invoice_id == invoice.id
@@ -423,8 +432,8 @@ def test_capture_partial_payment_unchanged_when_flag_false(w2_db: Session) -> No
     )
     assert captured.status == "partial"
     assert captured.outstanding_balance == pytest.approx(550.0)
-    intent = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
-    assert intent.membership_message_class == WELCOME
+    assert w2_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    assert _outbox_event_count(w2_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 0
 
 
 def test_renewal_explicit_false_creates_no_intent(w2_db: Session) -> None:
@@ -440,24 +449,55 @@ def test_renewal_explicit_false_creates_no_intent(w2_db: Session) -> None:
     )
     _capture(w2_db, second.id, send_invoice_on_whatsapp=False)
     assert w2_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    assert _outbox_event_count(w2_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 0
 
 
-def test_omitted_checkbox_stages_welcome_intent(w2_db: Session) -> None:
+def test_omitted_checkbox_creates_no_intent(w2_db: Session) -> None:
     plan, member = _plan(w2_db), _member(w2_db, "9100000301")
     sub, _ = _subscription(w2_db, member, plan)
     _capture(w2_db, sub.id)
-    intent = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
-    assert intent.membership_message_class == WELCOME
-    assert intent.idempotency_key == invoice_whatsapp_idempotency_key(intent.invoice_id)
+    assert w2_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    assert _outbox_event_count(w2_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 0
 
 
 def test_welcome_intent_key_is_invoice_scoped_not_subscription(w2_db: Session) -> None:
     plan, member = _plan(w2_db), _member(w2_db, "9100000302")
     sub, _ = _subscription(w2_db, member, plan)
-    _capture(w2_db, sub.id, send_invoice_on_whatsapp=False)
+    _capture(w2_db, sub.id, send_invoice_on_whatsapp=True)
     intent = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
     assert intent.idempotency_key.startswith("vyon:invoice:")
     assert "membership-welcome" not in intent.idempotency_key
+
+
+def test_renewal_omitted_checkbox_creates_no_intent(w2_db: Session) -> None:
+    plan, member = _plan(w2_db), _member(w2_db, "9100000303")
+    first, _ = _subscription(w2_db, member, plan)
+    first.status = "expired"
+    w2_db.commit()
+    second, _ = SubscriptionService(w2_db).assign_subscription(
+        member_id=member.id,
+        plan_id=plan.id,
+        start_date=date.today(),
+        assignment_intent=ASSIGNMENT_INTENT_RENEW,
+    )
+    _capture(w2_db, second.id)
+    assert w2_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+
+
+def test_duplicate_capture_with_true_preserves_intent_and_invoice_outbox(w2_db: Session) -> None:
+    plan, member = _plan(w2_db), _member(w2_db, "9100000304")
+    sub, _ = _subscription(w2_db, member, plan)
+    _capture(w2_db, sub.id, send_invoice_on_whatsapp=True)
+    intent = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    intent.state = "sent"
+    intent.retry_count = 2
+    w2_db.commit()
+    _capture(w2_db, sub.id, send_invoice_on_whatsapp=True)
+    assert w2_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 1
+    assert _outbox_event_count(w2_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 1
+    w2_db.refresh(intent)
+    assert intent.state == "sent"
+    assert intent.retry_count == 2
 
 
 def test_renewal_on_capture_path(w2_db: Session) -> None:
@@ -472,5 +512,6 @@ def test_renewal_on_capture_path(w2_db: Session) -> None:
         assignment_intent=ASSIGNMENT_INTENT_RENEW,
     )
     _capture(w2_db, second.id, send_invoice_on_whatsapp=True)
+    assert _outbox_event_count(w2_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 1
     intent = w2_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
     assert intent.membership_message_class == RENEWAL

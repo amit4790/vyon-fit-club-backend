@@ -25,8 +25,17 @@ from models import (
     MembershipSubscription,
 )
 from schemas.auth import UserInfo
+from business_outbox.event_types import BusinessEventType
 from services.auth_service import AuthService
 from services.subscription_service import SubscriptionService
+
+
+def _outbox_event_count(db: Session, event_type: BusinessEventType) -> int:
+    return db.execute(
+        select(func.count())
+        .select_from(BusinessOutboxEvent)
+        .where(BusinessOutboxEvent.event_type == event_type.value)
+    ).scalar_one()
 
 _ORG_UUID = "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee"
 
@@ -140,7 +149,7 @@ def _payment_body(*, send_invoice_on_whatsapp: bool) -> dict:
     }
 
 
-def test_http_capture_without_flag_stages_welcome_intent(admin_client: TestClient, payment_db: Session) -> None:
+def test_http_capture_without_flag_leaves_no_intent(admin_client: TestClient, payment_db: Session) -> None:
     plan = _seed_plan(payment_db)
     member = _seed_member(payment_db, "9200000001")
     sub, _ = SubscriptionService(payment_db).assign_subscription(
@@ -156,12 +165,13 @@ def test_http_capture_without_flag_stages_welcome_intent(admin_client: TestClien
     )
     assert response.status_code == 200
     assert response.json()["data"]["status"] == "paid"
-    intent = payment_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
-    assert intent.membership_message_class == "welcome"
+    assert payment_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    assert _outbox_event_count(payment_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 0
+    assert _outbox_event_count(payment_db, BusinessEventType.MEMBERSHIP_WELCOME_REQUESTED) == 1
 
 
-def test_http_capture_omits_whatsapp_field_stages_welcome_intent(admin_client: TestClient, payment_db: Session) -> None:
-    """JSON body without send_invoice_on_whatsapp — schema default false; welcome still stages intent (Phase 2)."""
+def test_http_capture_omits_whatsapp_field_leaves_no_intent(admin_client: TestClient, payment_db: Session) -> None:
+    """JSON body without send_invoice_on_whatsapp — schema default false, no invoice intent."""
     plan = _seed_plan(payment_db)
     member = _seed_member(payment_db, "9200000099")
     sub, _ = SubscriptionService(payment_db).assign_subscription(
@@ -182,8 +192,8 @@ def test_http_capture_omits_whatsapp_field_stages_welcome_intent(admin_client: T
     assert response.status_code == 200
     body = response.json()["data"]
     assert body["status"] == "paid"
-    intent = payment_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
-    assert intent.membership_message_class == "welcome"
+    assert payment_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    assert _outbox_event_count(payment_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 0
 
 
 def test_http_capture_with_flag_stages_intent(admin_client: TestClient, payment_db: Session) -> None:
@@ -208,6 +218,8 @@ def test_http_capture_with_flag_stages_intent(admin_client: TestClient, payment_
     assert intent.membership_message_class == "welcome"
     assert intent.state == "pending"
     assert invoice.status == "paid"
+    assert _outbox_event_count(payment_db, BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED) == 1
+    assert _outbox_event_count(payment_db, BusinessEventType.MEMBERSHIP_WELCOME_REQUESTED) == 1
 
 
 def test_http_capture_missing_org_config_returns_503_and_rolls_back_invoice(
@@ -367,8 +379,7 @@ def test_http_partial_payment_with_flag_false(admin_client: TestClient, payment_
     )
     assert response.status_code == 200
     assert response.json()["data"]["status"] == "partial"
-    intent = payment_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
-    assert intent.membership_message_class == "welcome"
+    assert payment_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
 
 
 def test_http_payment_requires_admin_auth(admin_client: TestClient, payment_db: Session) -> None:

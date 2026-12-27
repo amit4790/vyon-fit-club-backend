@@ -53,7 +53,7 @@ Tests: `tests/test_membership_message_classification.py`.
 
 | Phase | Required coverage |
 |-------|-------------------|
-| W2 | Payment capture, intent staging (welcome auto-stage; renewal checkbox), classification, transaction atomicity, API compatibility |
+| W2 | Payment capture, intent staging (`send_invoice_on_whatsapp` for welcome and renewal), classification, transaction atomicity, API compatibility |
 | W3 | Outbox, events, worker claims, retry/failure |
 | W4 | Contact, eligibility, entitlement, consent, templates |
 | W5 | Checkbox/API contract, default false, entitlement UX |

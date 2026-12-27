@@ -197,18 +197,34 @@ def test_duplicate_capture_does_not_duplicate_welcome(
     assert welcome_count == 1
 
 
-def test_invoice_whatsapp_intent_stages_on_first_capture_without_checkbox(
+def test_w7_welcome_outbox_without_whatsapp_checkbox_does_not_stage_invoice_intent(
+    w7_inv_db: Session,
+    stub_pdf_render: None,
+) -> None:
+    from business_outbox.event_types import BusinessEventType
+
+    plan, member = _seed_plan_member(w7_inv_db)
+    sub, _ = _assign(w7_inv_db, member.id, plan.id)
+    _capture(w7_inv_db, sub.id, send_whatsapp=False)
+    welcome_count = w7_inv_db.execute(
+        select(func.count())
+        .select_from(BusinessOutboxEvent)
+        .where(BusinessOutboxEvent.event_type == BusinessEventType.MEMBERSHIP_WELCOME_REQUESTED.value)
+    ).scalar_one()
+    intent_count = w7_inv_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    assert welcome_count == 1
+    assert intent_count == 0
+
+
+def test_invoice_whatsapp_intent_still_stages_when_enabled(
     w7_inv_db: Session,
     stub_pdf_render: None,
 ) -> None:
     plan, member = _seed_plan_member(w7_inv_db)
     sub, _ = _assign(w7_inv_db, member.id, plan.id)
-    _capture(w7_inv_db, sub.id, send_whatsapp=False)
-    intent = w7_inv_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
-    assert intent.membership_message_class == "welcome"
-    from services.invoice_whatsapp_intent_service import invoice_whatsapp_idempotency_key
-
-    assert intent.idempotency_key == invoice_whatsapp_idempotency_key(intent.invoice_id)
+    _capture(w7_inv_db, sub.id, send_whatsapp=True)
+    intent_count = w7_inv_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    assert intent_count == 1
 
 
 def test_welcome_staging_failure_rolls_back_payment_capture(

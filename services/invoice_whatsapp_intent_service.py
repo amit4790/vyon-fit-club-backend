@@ -158,12 +158,10 @@ def _should_stage_intent_for_class(
     *,
     send_invoice_on_whatsapp: bool,
 ) -> bool:
-    """Welcome (first-ever) invoices always stage; renewals only when explicitly opted in."""
-    if membership_message_class == WELCOME:
-        return True
-    if membership_message_class == RENEWAL:
-        return bool(send_invoice_on_whatsapp)
-    return False
+    """Checkbox opt-in applies equally to welcome and renewal; class only selects message type."""
+    if membership_message_class not in (WELCOME, RENEWAL):
+        return False
+    return bool(send_invoice_on_whatsapp)
 
 
 def stage_invoice_whatsapp_delivery_intent(
