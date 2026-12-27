@@ -109,8 +109,14 @@ def test_outbox_created_with_intent_same_transaction(w3_db: Session) -> None:
     assert outbox.event_type == BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED.value
     assert outbox.event_id == outbox_event_id_for_idempotency_key(intent.idempotency_key)
     payload = validate_invoice_whatsapp_intent_payload(outbox.payload)
+    assert payload["schema_version"] == 2
     assert payload["intent_id"] == intent.id
     assert payload["subscription_id"] == sub.id
+    assert payload["member_id"] == invoice.member_id
+    assert payload["invoice_whatsapp_opt_in"] is True
+    assert payload["utility_consent_idempotency_key"] == f"vyon:invoice:{invoice.id}:utility_opt_in"
+    assert payload["consent_provenance"] == "vyon_payment_capture_checkbox"
+    assert payload["phone_e164"].startswith("+")
     w3_db.rollback()
     assert w3_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 0
     assert w3_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0

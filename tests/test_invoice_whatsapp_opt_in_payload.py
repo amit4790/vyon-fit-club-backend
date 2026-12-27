@@ -55,3 +55,97 @@ def test_v2_requires_explicit_opt_in() -> None:
                 "invoice_whatsapp_opt_in": False,
             }
         )
+
+
+def test_v2_rejects_invalid_phone_e164() -> None:
+    with pytest.raises(InvoiceWhatsappIntentPayloadError, match="phone_e164"):
+        validate_invoice_whatsapp_intent_payload(
+            {
+                "schema_version": 2,
+                "intent_id": 1,
+                "invoice_id": 2,
+                "subscription_id": 3,
+                "member_id": 4,
+                "phone_e164": "919876543210",
+                "idempotency_key": "vyon:invoice:2",
+                "utility_consent_idempotency_key": "vyon:invoice:2:utility_opt_in",
+                "invoice_whatsapp_opt_in": True,
+            }
+        )
+
+
+def test_v2_utility_consent_key_must_match_invoice() -> None:
+    with pytest.raises(InvoiceWhatsappIntentPayloadError, match="utility_consent_idempotency_key_mismatch"):
+        validate_invoice_whatsapp_intent_payload(
+            {
+                "schema_version": 2,
+                "intent_id": 1,
+                "invoice_id": 2,
+                "subscription_id": 3,
+                "member_id": 4,
+                "phone_e164": "+919876543210",
+                "idempotency_key": "vyon:invoice:2",
+                "utility_consent_idempotency_key": "vyon:invoice:99:utility_opt_in",
+                "invoice_whatsapp_opt_in": True,
+            }
+        )
+
+
+def test_v2_invalid_consent_provenance_rejected() -> None:
+    with pytest.raises(InvoiceWhatsappIntentPayloadError, match="consent_provenance"):
+        validate_invoice_whatsapp_intent_payload(
+            {
+                "schema_version": 2,
+                "intent_id": 1,
+                "invoice_id": 2,
+                "subscription_id": 3,
+                "member_id": 4,
+                "phone_e164": "+919876543210",
+                "idempotency_key": "vyon:invoice:2",
+                "utility_consent_idempotency_key": "vyon:invoice:2:utility_opt_in",
+                "invoice_whatsapp_opt_in": True,
+                "consent_provenance": "inferred_from_payment",
+            }
+        )
+
+
+def test_build_rejects_opt_in_false() -> None:
+    with pytest.raises(InvoiceWhatsappIntentPayloadError, match="invoice_whatsapp_opt_in_required"):
+        build_invoice_whatsapp_intent_payload(
+            intent_id=1,
+            invoice_id=2,
+            subscription_id=3,
+            member_id=4,
+            phone_e164="+919876543210",
+            idempotency_key="vyon:invoice:2",
+            membership_message_class="welcome",
+            invoice_whatsapp_opt_in=False,
+        )
+
+
+def test_gms_parity_required_v2_fields_present() -> None:
+    """Fields required by GMS record_utility_consent_from_vyon_invoice_opt_in / validate."""
+    payload = build_invoice_whatsapp_intent_payload(
+        intent_id=3,
+        invoice_id=850,
+        subscription_id=11,
+        member_id=9,
+        phone_e164="+918800240055",
+        idempotency_key="vyon:invoice:850",
+        membership_message_class="renewal",
+    )
+    for key in (
+        "schema_version",
+        "intent_id",
+        "invoice_id",
+        "subscription_id",
+        "member_id",
+        "phone_e164",
+        "invoice_whatsapp_opt_in",
+        "utility_consent_idempotency_key",
+        "idempotency_key",
+        "consent_provenance",
+    ):
+        assert key in payload
+    validated = validate_invoice_whatsapp_intent_payload(payload)
+    assert validated["consent_provenance"] == "vyon_payment_capture_checkbox"
