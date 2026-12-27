@@ -128,7 +128,7 @@ def test_phone_fallback_when_mobile_empty_uses_phone_field(w3_db: Session) -> No
     sub, invoice = _seed_invoice(w3_db)
     member = w3_db.get(Member, invoice.member_id)
     assert member is not None
-    member.mobile_number = "   "
+    member.mobile_number = ""
     member.phone = "9876543210"
     w3_db.flush()
     stage_invoice_whatsapp_delivery_intent(
@@ -140,6 +140,25 @@ def test_phone_fallback_when_mobile_empty_uses_phone_field(w3_db: Session) -> No
     )
     payload = validate_invoice_whatsapp_intent_payload(w3_db.execute(select(BusinessOutboxEvent)).scalar_one().payload)
     assert payload["phone_e164"] == "+919876543210"
+
+
+def test_whitespace_mobile_number_does_not_fall_back_to_phone(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    member = w3_db.get(Member, invoice.member_id)
+    assert member is not None
+    member.mobile_number = "   "
+    member.phone = "9876543210"
+    w3_db.flush()
+    with pytest.raises(InvoiceWhatsappIntentError, match="member_phone"):
+        stage_invoice_whatsapp_delivery_intent(
+            w3_db,
+            invoice_id=invoice.id,
+            member_id=invoice.member_id,
+            subscription_id=sub.id,
+            send_invoice_on_whatsapp=True,
+        )
+    assert w3_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    assert w3_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 0
 
 
 def test_both_phone_fields_empty_fails_closed(w3_db: Session) -> None:

@@ -127,13 +127,11 @@ def _validate_payment_context(
 
 
 def _member_phone_e164_for_staging(session: Session, member_id: int) -> str:
-    """GMS trusted-source parity: mobile_number when populated, else phone; shared normalizer."""
+    """GMS trusted-source parity: (mobile_number or phone or '').strip() then shared normalizer."""
     member = session.get(Member, member_id)
     if member is None:
         raise InvoiceWhatsappIntentError("member_not_found_for_intent")
-    mobile = (member.mobile_number or "").strip()
-    phone = (member.phone or "").strip()
-    raw = mobile if mobile else phone
+    raw = (member.mobile_number or member.phone or "").strip()
     if not raw:
         raise InvoiceWhatsappIntentError("member_phone_invalid_for_intent")
     normalized = normalize_phone_e164(raw)
