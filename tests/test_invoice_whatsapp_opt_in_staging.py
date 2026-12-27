@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 from business_outbox.event_types import BusinessEventType
 from business_outbox.invoice_whatsapp_intent_payload import (
+    InvoiceWhatsappIntentPayloadError,
     PAYLOAD_SCHEMA_VERSION_V1,
     PAYLOAD_SCHEMA_VERSION_V2,
     utility_consent_idempotency_key_for_invoice,
@@ -26,6 +27,7 @@ from services.invoice_whatsapp_intent_service import (
     invoice_whatsapp_idempotency_key,
     stage_invoice_whatsapp_delivery_intent,
 )
+from services.invoice_whatsapp_outbox_service import InvoiceWhatsappOutboxStagingError
 from services.invoice_whatsapp_outbox_service import outbox_event_id_for_idempotency_key
 from tests.test_w3_vyon_outbox_staging import _ORG, _TABLES, _seed_invoice
 
@@ -255,9 +257,36 @@ def test_intent_without_outbox_fails_closed_on_replay(w3_db: Session) -> None:
         )
 
 
-def test_legacy_v1_outbox_replay_stays_v1(w3_db: Session) -> None:
+def _stage_manual_outbox(
+    w3_db: Session,
+    *,
+    intent: InvoiceWhatsappDeliveryIntent,
+    subscription_id: int,
+    payload: dict,
+    org_id: UUID,
+) -> dict:
     from business_outbox.envelope import BusinessEventEnvelope, SCHEMA_VERSION
 
+    event_id = outbox_event_id_for_idempotency_key(intent.idempotency_key)
+    envelope = BusinessEventEnvelope(
+        event_id=event_id,
+        event_type=BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED,
+        schema_version=SCHEMA_VERSION,
+        organization_id=org_id,
+        business_system="vyon",
+        aggregate_type="invoice_whatsapp_delivery_intent",
+        aggregate_id=str(intent.id),
+        occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        organization_timezone="Asia/Kolkata",
+        correlation_id=event_id,
+        payload=payload,
+    )
+    BusinessOutboxWriter(w3_db).stage(envelope)
+    w3_db.flush()
+    return dict(payload)
+
+
+def test_legacy_v1_minimal_outbox_replay_preserves_payload_exactly(w3_db: Session) -> None:
     sub, invoice = _seed_invoice(w3_db)
     org_id = UUID(_ORG)
     intent = InvoiceWhatsappDeliveryIntent(
@@ -278,22 +307,9 @@ def test_legacy_v1_outbox_replay_stays_v1(w3_db: Session) -> None:
         "subscription_id": sub.id,
         "idempotency_key": intent.idempotency_key,
     }
-    event_id = outbox_event_id_for_idempotency_key(intent.idempotency_key)
-    envelope = BusinessEventEnvelope(
-        event_id=event_id,
-        event_type=BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED,
-        schema_version=SCHEMA_VERSION,
-        organization_id=org_id,
-        business_system="vyon",
-        aggregate_type="invoice_whatsapp_delivery_intent",
-        aggregate_id=str(intent.id),
-        occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        organization_timezone="Asia/Kolkata",
-        correlation_id=event_id,
-        payload=v1_payload,
+    before = _stage_manual_outbox(
+        w3_db, intent=intent, subscription_id=sub.id, payload=v1_payload, org_id=org_id
     )
-    BusinessOutboxWriter(w3_db).stage(envelope)
-    w3_db.flush()
     stage_invoice_whatsapp_delivery_intent(
         w3_db,
         invoice_id=invoice.id,
@@ -301,11 +317,175 @@ def test_legacy_v1_outbox_replay_stays_v1(w3_db: Session) -> None:
         subscription_id=sub.id,
         send_invoice_on_whatsapp=True,
     )
-    payload = validate_invoice_whatsapp_intent_payload(
-        w3_db.execute(select(BusinessOutboxEvent)).scalar_one().payload
+    after = dict(w3_db.execute(select(BusinessOutboxEvent)).scalar_one().payload)
+    assert after == before
+    assert after["schema_version"] == PAYLOAD_SCHEMA_VERSION_V1
+    assert "membership_message_class" not in after
+
+
+def test_legacy_v1_with_membership_class_replay_unchanged(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    org_id = UUID(_ORG)
+    intent = InvoiceWhatsappDeliveryIntent(
+        organization_id=org_id,
+        invoice_id=invoice.id,
+        member_id=invoice.member_id,
+        idempotency_key=invoice_whatsapp_idempotency_key(invoice.id),
+        state="pending",
+        dispatch_date_ist=date.today(),
+        membership_message_class="welcome",
     )
-    assert payload["schema_version"] == PAYLOAD_SCHEMA_VERSION_V1
-    assert "phone_e164" not in payload
+    w3_db.add(intent)
+    w3_db.flush()
+    v1_payload = {
+        "schema_version": PAYLOAD_SCHEMA_VERSION_V1,
+        "intent_id": intent.id,
+        "invoice_id": invoice.id,
+        "subscription_id": sub.id,
+        "idempotency_key": intent.idempotency_key,
+        "membership_message_class": "welcome",
+    }
+    before = _stage_manual_outbox(
+        w3_db, intent=intent, subscription_id=sub.id, payload=v1_payload, org_id=org_id
+    )
+    stage_invoice_whatsapp_delivery_intent(
+        w3_db,
+        invoice_id=invoice.id,
+        member_id=invoice.member_id,
+        subscription_id=sub.id,
+        send_invoice_on_whatsapp=True,
+    )
+    after = dict(w3_db.execute(select(BusinessOutboxEvent)).scalar_one().payload)
+    assert after == before
+
+
+def test_v2_replay_without_consent_provenance_preserves_original(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    org_id = UUID(_ORG)
+    intent = InvoiceWhatsappDeliveryIntent(
+        organization_id=org_id,
+        invoice_id=invoice.id,
+        member_id=invoice.member_id,
+        idempotency_key=invoice_whatsapp_idempotency_key(invoice.id),
+        state="pending",
+        dispatch_date_ist=date.today(),
+        membership_message_class="welcome",
+    )
+    w3_db.add(intent)
+    w3_db.flush()
+    v2_payload = {
+        "schema_version": PAYLOAD_SCHEMA_VERSION_V2,
+        "intent_id": intent.id,
+        "invoice_id": invoice.id,
+        "subscription_id": sub.id,
+        "member_id": invoice.member_id,
+        "phone_e164": "+919876543210",
+        "idempotency_key": intent.idempotency_key,
+        "utility_consent_idempotency_key": utility_consent_idempotency_key_for_invoice(invoice.id),
+        "invoice_whatsapp_opt_in": True,
+    }
+    validate_invoice_whatsapp_intent_payload(v2_payload)
+    before = _stage_manual_outbox(
+        w3_db, intent=intent, subscription_id=sub.id, payload=v2_payload, org_id=org_id
+    )
+    assert "consent_provenance" not in before
+    stage_invoice_whatsapp_delivery_intent(
+        w3_db,
+        invoice_id=invoice.id,
+        member_id=invoice.member_id,
+        subscription_id=sub.id,
+        send_invoice_on_whatsapp=True,
+    )
+    after = dict(w3_db.execute(select(BusinessOutboxEvent)).scalar_one().payload)
+    assert after == before
+    assert "consent_provenance" not in after
+
+
+def _intent_fixture(w3_db: Session, sub, invoice) -> tuple[InvoiceWhatsappDeliveryIntent, UUID]:
+    org_id = UUID(_ORG)
+    intent = InvoiceWhatsappDeliveryIntent(
+        organization_id=org_id,
+        invoice_id=invoice.id,
+        member_id=invoice.member_id,
+        idempotency_key=invoice_whatsapp_idempotency_key(invoice.id),
+        state="pending",
+        dispatch_date_ist=date.today(),
+        membership_message_class="welcome",
+    )
+    w3_db.add(intent)
+    w3_db.flush()
+    return intent, org_id
+
+
+def test_replay_intent_id_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    intent, org_id = _intent_fixture(w3_db, sub, invoice)
+    bad = {
+        "schema_version": PAYLOAD_SCHEMA_VERSION_V1,
+        "intent_id": intent.id + 999,
+        "invoice_id": invoice.id,
+        "subscription_id": sub.id,
+        "idempotency_key": intent.idempotency_key,
+    }
+    _stage_manual_outbox(w3_db, intent=intent, subscription_id=sub.id, payload=bad, org_id=org_id)
+    with pytest.raises(InvoiceWhatsappOutboxStagingError, match="intent_mismatch"):
+        stage_invoice_whatsapp_delivery_intent(
+            w3_db,
+            invoice_id=invoice.id,
+            member_id=invoice.member_id,
+            subscription_id=sub.id,
+            send_invoice_on_whatsapp=True,
+        )
+    assert w3_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+
+
+def test_replay_subscription_id_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    intent, org_id = _intent_fixture(w3_db, sub, invoice)
+    bad = {
+        "schema_version": PAYLOAD_SCHEMA_VERSION_V1,
+        "intent_id": intent.id,
+        "invoice_id": invoice.id,
+        "subscription_id": sub.id + 999,
+        "idempotency_key": intent.idempotency_key,
+    }
+    _stage_manual_outbox(w3_db, intent=intent, subscription_id=sub.id, payload=bad, org_id=org_id)
+    with pytest.raises(InvoiceWhatsappOutboxStagingError, match="subscription_mismatch"):
+        stage_invoice_whatsapp_delivery_intent(
+            w3_db,
+            invoice_id=invoice.id,
+            member_id=invoice.member_id,
+            subscription_id=sub.id,
+            send_invoice_on_whatsapp=True,
+        )
+    assert w3_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+
+
+def test_replay_member_id_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    intent, org_id = _intent_fixture(w3_db, sub, invoice)
+    bad = {
+        "schema_version": PAYLOAD_SCHEMA_VERSION_V2,
+        "intent_id": intent.id,
+        "invoice_id": invoice.id,
+        "subscription_id": sub.id,
+        "member_id": invoice.member_id + 999,
+        "phone_e164": "+919876543210",
+        "idempotency_key": intent.idempotency_key,
+        "utility_consent_idempotency_key": utility_consent_idempotency_key_for_invoice(invoice.id),
+        "invoice_whatsapp_opt_in": True,
+    }
+    validate_invoice_whatsapp_intent_payload(bad)
+    _stage_manual_outbox(w3_db, intent=intent, subscription_id=sub.id, payload=bad, org_id=org_id)
+    with pytest.raises(InvoiceWhatsappOutboxStagingError, match="member_mismatch"):
+        stage_invoice_whatsapp_delivery_intent(
+            w3_db,
+            invoice_id=invoice.id,
+            member_id=invoice.member_id,
+            subscription_id=sub.id,
+            send_invoice_on_whatsapp=True,
+        )
+    assert w3_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
 
 
 def test_historical_replay_without_checkbox_does_not_fabricate_consent(w3_db: Session) -> None:

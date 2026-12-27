@@ -52,7 +52,9 @@ def _assert_replay_payload_matches_intent(
     intent: InvoiceWhatsappDeliveryIntent,
     subscription_id: int,
 ) -> dict[str, Any]:
-    validated = validate_invoice_whatsapp_intent_payload(payload)
+    """Validate identity only; replay must use the persisted payload verbatim (writer equality)."""
+    persisted = dict(payload)
+    validated = validate_invoice_whatsapp_intent_payload(persisted)
     if validated["intent_id"] != intent.id:
         raise InvoiceWhatsappOutboxStagingError("replay_payload_intent_mismatch")
     if validated["invoice_id"] != intent.invoice_id:
@@ -64,7 +66,7 @@ def _assert_replay_payload_matches_intent(
     if validated["schema_version"] == PAYLOAD_SCHEMA_VERSION_V2:
         if validated["member_id"] != intent.member_id:
             raise InvoiceWhatsappOutboxStagingError("replay_payload_member_mismatch")
-    return validated
+    return dict(payload)
 
 
 def _occurred_at_for_intent_outbox(
