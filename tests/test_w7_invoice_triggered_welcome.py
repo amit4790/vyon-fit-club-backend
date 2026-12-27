@@ -197,15 +197,18 @@ def test_duplicate_capture_does_not_duplicate_welcome(
     assert welcome_count == 1
 
 
-def test_invoice_whatsapp_intent_still_stages_when_enabled(
+def test_invoice_whatsapp_intent_stages_on_first_capture_without_checkbox(
     w7_inv_db: Session,
     stub_pdf_render: None,
 ) -> None:
     plan, member = _seed_plan_member(w7_inv_db)
     sub, _ = _assign(w7_inv_db, member.id, plan.id)
-    _capture(w7_inv_db, sub.id, send_whatsapp=True)
-    intent_count = w7_inv_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one()
-    assert intent_count == 1
+    _capture(w7_inv_db, sub.id, send_whatsapp=False)
+    intent = w7_inv_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    assert intent.membership_message_class == "welcome"
+    from services.invoice_whatsapp_intent_service import invoice_whatsapp_idempotency_key
+
+    assert intent.idempotency_key == invoice_whatsapp_idempotency_key(intent.invoice_id)
 
 
 def test_welcome_staging_failure_rolls_back_payment_capture(

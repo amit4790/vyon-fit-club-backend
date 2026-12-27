@@ -79,7 +79,7 @@ def _assign_sub(db: Session):
     )
 
 
-def test_capture_whatsapp_disabled_no_intent_or_outbox(client: TestClient, payment_db: Session) -> None:
+def test_capture_whatsapp_disabled_stages_welcome_intent_and_w7_outbox(client: TestClient, payment_db: Session) -> None:
     sub, _ = _assign_sub(payment_db)
     res = client.post(
         f"/api/admin/subscriptions/{sub.id}/payment",
@@ -87,8 +87,9 @@ def test_capture_whatsapp_disabled_no_intent_or_outbox(client: TestClient, payme
         headers=_auth_headers(),
     )
     assert res.status_code == 200
-    assert payment_db.scalar(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)) == 0
-    assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 0
+    assert payment_db.scalar(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)) == 1
+    # W7 membership welcome + invoice intent outbox (Phase 2 auto welcome intent).
+    assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 2
 
 
 def test_capture_whatsapp_enabled_stages_intent_and_outbox(client: TestClient, payment_db: Session) -> None:
@@ -100,7 +101,7 @@ def test_capture_whatsapp_enabled_stages_intent_and_outbox(client: TestClient, p
     )
     assert res.status_code == 200
     assert payment_db.scalar(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)) == 1
-    assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 1
+    assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 2
 
 
 def test_failed_capture_after_pdf_rolls_back_before_staging(

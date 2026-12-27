@@ -10,14 +10,14 @@
 4. Membership classification is **first-ever welcome** (not renewal).
 5. The welcome outbox row is written in the **same database transaction** as payment capture (with invoice WhatsApp intent staging).
 
-GMS consumes the event and attaches the **same Vyon invoice PDF** via HMAC (`gms-backend` PR #54).
+GMS consumes the event for **member projection / audit only** (Phase 2). Outbound invoice WhatsApp uses the **W2** intent (`vyon:invoice:{invoice_id}`) and GMS invoice dispatcher.
 
 ## Flow
 
 ```
 Member → Assign subscription (pending invoice, no W7)
-      → Capture payment → PDF on disk → W7 outbox (if welcome) + optional W2 intent → commit
-      → GMS outbox worker → welcome WhatsApp (document header = invoice PDF)
+      → Capture payment → PDF on disk → W7 outbox (if welcome) + W2 welcome intent (always on first-ever) → commit
+      → GMS: W7 → projection refresh (skip send) ; W2/W6 → one Broadcast message per invoice
 ```
 
 ## Idempotency

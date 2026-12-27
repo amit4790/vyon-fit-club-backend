@@ -140,7 +140,7 @@ def _payment_body(*, send_invoice_on_whatsapp: bool) -> dict:
     }
 
 
-def test_http_capture_without_flag_leaves_no_intent(admin_client: TestClient, payment_db: Session) -> None:
+def test_http_capture_without_flag_stages_welcome_intent(admin_client: TestClient, payment_db: Session) -> None:
     plan = _seed_plan(payment_db)
     member = _seed_member(payment_db, "9200000001")
     sub, _ = SubscriptionService(payment_db).assign_subscription(
@@ -156,11 +156,12 @@ def test_http_capture_without_flag_leaves_no_intent(admin_client: TestClient, pa
     )
     assert response.status_code == 200
     assert response.json()["data"]["status"] == "paid"
-    assert payment_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    intent = payment_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    assert intent.membership_message_class == "welcome"
 
 
-def test_http_capture_omits_whatsapp_field_leaves_no_intent(admin_client: TestClient, payment_db: Session) -> None:
-    """JSON body without send_invoice_on_whatsapp — schema default false, no intent."""
+def test_http_capture_omits_whatsapp_field_stages_welcome_intent(admin_client: TestClient, payment_db: Session) -> None:
+    """JSON body without send_invoice_on_whatsapp — schema default false; welcome still stages intent (Phase 2)."""
     plan = _seed_plan(payment_db)
     member = _seed_member(payment_db, "9200000099")
     sub, _ = SubscriptionService(payment_db).assign_subscription(
@@ -181,7 +182,8 @@ def test_http_capture_omits_whatsapp_field_leaves_no_intent(admin_client: TestCl
     assert response.status_code == 200
     body = response.json()["data"]
     assert body["status"] == "paid"
-    assert payment_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    intent = payment_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    assert intent.membership_message_class == "welcome"
 
 
 def test_http_capture_with_flag_stages_intent(admin_client: TestClient, payment_db: Session) -> None:
@@ -365,7 +367,8 @@ def test_http_partial_payment_with_flag_false(admin_client: TestClient, payment_
     )
     assert response.status_code == 200
     assert response.json()["data"]["status"] == "partial"
-    assert payment_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 0
+    intent = payment_db.execute(select(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    assert intent.membership_message_class == "welcome"
 
 
 def test_http_payment_requires_admin_auth(admin_client: TestClient, payment_db: Session) -> None:
