@@ -35,15 +35,28 @@ def outbox_event_id_for_idempotency_key(idempotency_key: str) -> UUID:
 
 def lookup_invoice_whatsapp_intent_outbox_event(
     session: Session,
-    idempotency_key: str,
+    intent: InvoiceWhatsappDeliveryIntent,
 ) -> BusinessOutboxEvent | None:
-    event_id = outbox_event_id_for_idempotency_key(idempotency_key)
-    return session.execute(
-        select(BusinessOutboxEvent).where(
-            BusinessOutboxEvent.event_id == event_id,
-            BusinessOutboxEvent.event_type == BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED.value,
-        )
+    """Locate a durable outbox row for replay, including corrupted envelope metadata."""
+    event_id = outbox_event_id_for_idempotency_key(intent.idempotency_key)
+    by_event_id = session.execute(
+        select(BusinessOutboxEvent).where(BusinessOutboxEvent.event_id == event_id)
     ).scalar_one_or_none()
+    if by_event_id is not None:
+        return by_event_id
+
+    matches = session.scalars(
+        select(BusinessOutboxEvent).where(
+            BusinessOutboxEvent.organization_id == intent.organization_id,
+            BusinessOutboxEvent.aggregate_type == AGGREGATE_TYPE_INTENT,
+            BusinessOutboxEvent.aggregate_id == str(intent.id),
+        )
+    ).all()
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_identity_lookup_ambiguous")
+    return matches[0]
 
 
 def _assert_replay_payload_matches_intent(
@@ -128,7 +141,7 @@ def stage_invoice_whatsapp_intent_outbox_event(
     now: datetime | None = None,
 ) -> UUID:
     idempotency_key = intent.idempotency_key
-    existing_row = lookup_invoice_whatsapp_intent_outbox_event(session, idempotency_key)
+    existing_row = lookup_invoice_whatsapp_intent_outbox_event(session, intent)
 
     if replay_payload is not None:
         if existing_row is None:

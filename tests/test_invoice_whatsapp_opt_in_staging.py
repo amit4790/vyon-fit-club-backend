@@ -472,6 +472,34 @@ def _assert_replay_fails_without_outbox_side_effects(
     assert w3_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
 
 
+def test_replay_outbox_event_type_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    _intent_with_valid_v1_outbox(w3_db, sub, invoice)
+    row = w3_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    row.event_type = "membership_welcome_projection_staged"
+    w3_db.flush()
+    _assert_replay_fails_without_outbox_side_effects(
+        w3_db, sub=sub, invoice=invoice, error_match="event_type_mismatch"
+    )
+    assert (
+        w3_db.execute(select(BusinessOutboxEvent)).scalar_one().event_type
+        == "membership_welcome_projection_staged"
+    )
+
+
+def test_replay_outbox_event_id_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    intent, _payload = _intent_with_valid_v1_outbox(w3_db, sub, invoice)
+    row = w3_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    corrupted_event_id = uuid4()
+    row.event_id = corrupted_event_id
+    w3_db.flush()
+    _assert_replay_fails_without_outbox_side_effects(
+        w3_db, sub=sub, invoice=invoice, error_match="event_id_mismatch"
+    )
+    assert w3_db.execute(select(BusinessOutboxEvent)).scalar_one().event_id == corrupted_event_id
+
+
 def test_replay_outbox_organization_mismatch_fails_closed(w3_db: Session) -> None:
     sub, invoice = _seed_invoice(w3_db)
     intent, org_id = _intent_fixture(w3_db, sub, invoice)

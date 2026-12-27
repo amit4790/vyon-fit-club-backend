@@ -150,7 +150,7 @@ def _finalize_staged_intent(
 ) -> InvoiceWhatsappDeliveryIntent:
     session.refresh(intent, attribute_names=["created_at"])
     authoritative_subscription_id = subscription_id
-    existing_outbox = lookup_invoice_whatsapp_intent_outbox_event(session, intent.idempotency_key)
+    existing_outbox = lookup_invoice_whatsapp_intent_outbox_event(session, intent)
     if existing_outbox is not None and existing_outbox.payload is not None:
         stage_invoice_whatsapp_intent_outbox_event(
             session,
