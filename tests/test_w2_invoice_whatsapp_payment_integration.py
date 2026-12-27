@@ -28,6 +28,7 @@ from schemas.auth import UserInfo
 from business_outbox.event_types import BusinessEventType
 from services.auth_service import AuthService
 from services.subscription_service import SubscriptionService
+from tests.invoice_pdf_test_stub import patch_render_invoice_pdf_to_tmp
 
 
 def _outbox_event_count(db: Session, event_type: BusinessEventType) -> int:
@@ -50,7 +51,7 @@ _TABLES = [
 
 
 @pytest.fixture(autouse=True)
-def _jwt_and_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
+def _jwt_and_side_effects(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("ENVIRONMENT", "development")
     monkeypatch.setattr(settings, "environment", "development")
     monkeypatch.setattr(settings, "jwt_secret_key", "w2-integration-jwt-secret-key-min-32-chars")
@@ -61,10 +62,7 @@ def _jwt_and_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda self, member_ids: None,
     )
     monkeypatch.setattr(SubscriptionService, "sync_expired_subscriptions", lambda self: None)
-    monkeypatch.setattr(
-        "services.invoice_service.InvoicePdfService.render_invoice_pdf",
-        lambda self, payload: "/tmp/w2-integration-invoice.pdf",
-    )
+    patch_render_invoice_pdf_to_tmp(monkeypatch, tmp_path)
 
 
 @pytest.fixture()
@@ -228,6 +226,10 @@ def test_http_capture_missing_org_config_returns_503_and_rolls_back_invoice(
     payment_db: Session,
 ) -> None:
     monkeypatch.setattr(settings, "gms_vyon_organization_id", "")
+    monkeypatch.setattr(
+        "services.invoice_service.stage_membership_welcome_after_invoice_pdf_if_first_ever",
+        lambda *args, **kwargs: None,
+    )
     plan = _seed_plan(payment_db)
     member = _seed_member(payment_db, "9200000003")
     sub, _ = SubscriptionService(payment_db).assign_subscription(
@@ -287,6 +289,10 @@ def test_http_capture_malformed_org_returns_503(
     payment_db: Session,
 ) -> None:
     monkeypatch.setattr(settings, "gms_vyon_organization_id", "not-a-valid-uuid")
+    monkeypatch.setattr(
+        "services.invoice_service.stage_membership_welcome_after_invoice_pdf_if_first_ever",
+        lambda *args, **kwargs: None,
+    )
     plan = _seed_plan(payment_db)
     member = _seed_member(payment_db, "9200000006")
     sub, _ = SubscriptionService(payment_db).assign_subscription(

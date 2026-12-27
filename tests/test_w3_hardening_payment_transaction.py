@@ -17,6 +17,7 @@ from database import Base, get_db
 from business_outbox.event_types import BusinessEventType
 from models import BusinessOutboxEvent, InvoiceWhatsappDeliveryIntent
 from services.subscription_service import SubscriptionService
+from tests.invoice_pdf_test_stub import patch_render_invoice_pdf_to_tmp
 from tests.test_w2_invoice_whatsapp_payment_integration import (
     _TABLES,
     _auth_headers,
@@ -27,7 +28,7 @@ from tests.test_w2_invoice_whatsapp_payment_integration import (
 
 
 @pytest.fixture()
-def payment_db(monkeypatch: pytest.MonkeyPatch) -> Session:
+def payment_db(monkeypatch: pytest.MonkeyPatch, tmp_path) -> Session:
     monkeypatch.setenv("ENVIRONMENT", "development")
     monkeypatch.setattr(settings, "environment", "development")
     monkeypatch.setattr(settings, "jwt_secret_key", "w3-hardening-jwt-secret-key-minimum-32")
@@ -38,10 +39,7 @@ def payment_db(monkeypatch: pytest.MonkeyPatch) -> Session:
         lambda self, member_ids: None,
     )
     monkeypatch.setattr(SubscriptionService, "sync_expired_subscriptions", lambda self: None)
-    monkeypatch.setattr(
-        "services.invoice_service.InvoicePdfService.render_invoice_pdf",
-        lambda self, payload: "/tmp/w3-hardening-invoice.pdf",
-    )
+    patch_render_invoice_pdf_to_tmp(monkeypatch, tmp_path)
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},

@@ -38,6 +38,7 @@ from services.invoice_whatsapp_intent_service import (
 from business_outbox.event_types import BusinessEventType
 from services.membership_message_classification import RENEWAL, WELCOME, classify_membership_message_class
 from services.subscription_service import SubscriptionService
+from tests.invoice_pdf_test_stub import patch_render_invoice_pdf_to_tmp
 
 _ORG_UUID = "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee"
 
@@ -71,11 +72,8 @@ def _stub_subscription_side_effects(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _stub_pdf_render(monkeypatch):
-    monkeypatch.setattr(
-        "services.invoice_service.InvoicePdfService.render_invoice_pdf",
-        lambda self, payload: "/tmp/test-invoice.pdf",
-    )
+def _stub_pdf_render(monkeypatch, tmp_path):
+    patch_render_invoice_pdf_to_tmp(monkeypatch, tmp_path)
 
 
 @pytest.fixture()
@@ -274,6 +272,10 @@ def test_repeat_staging_does_not_duplicate_or_reset_state(w2_db: Session) -> Non
 
 def test_missing_organization_uuid_fails_closed(monkeypatch: pytest.MonkeyPatch, w2_db: Session) -> None:
     monkeypatch.setattr(settings, "gms_vyon_organization_id", "")
+    monkeypatch.setattr(
+        "services.invoice_service.stage_membership_welcome_after_invoice_pdf_if_first_ever",
+        lambda *args, **kwargs: None,
+    )
     plan, member = _plan(w2_db), _member(w2_db, "9100000009")
     sub, _ = _subscription(w2_db, member, plan)
     with pytest.raises(InvoiceWhatsappIntentConfigurationError):
@@ -311,6 +313,10 @@ def test_capture_payment_response_unchanged_when_option_false(w2_db: Session) ->
 
 def test_route_maps_missing_org_to_503(monkeypatch: pytest.MonkeyPatch, w2_db: Session) -> None:
     monkeypatch.setattr(settings, "gms_vyon_organization_id", "")
+    monkeypatch.setattr(
+        "services.invoice_service.stage_membership_welcome_after_invoice_pdf_if_first_ever",
+        lambda *args, **kwargs: None,
+    )
     plan, member = _plan(w2_db), _member(w2_db, "9100000011")
     sub, _ = _subscription(w2_db, member, plan)
 
