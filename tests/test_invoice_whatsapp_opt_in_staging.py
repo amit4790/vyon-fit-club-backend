@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import create_engine, func, select
@@ -434,6 +434,127 @@ def _intent_fixture(w3_db: Session, sub, invoice) -> tuple[InvoiceWhatsappDelive
     w3_db.add(intent)
     w3_db.flush()
     return intent, org_id
+
+
+def _v1_replay_payload(intent: InvoiceWhatsappDeliveryIntent, sub, invoice) -> dict:
+    return {
+        "schema_version": PAYLOAD_SCHEMA_VERSION_V1,
+        "intent_id": intent.id,
+        "invoice_id": invoice.id,
+        "subscription_id": sub.id,
+        "idempotency_key": intent.idempotency_key,
+    }
+
+
+def _intent_with_valid_v1_outbox(w3_db: Session, sub, invoice) -> tuple[InvoiceWhatsappDeliveryIntent, dict]:
+    intent, org_id = _intent_fixture(w3_db, sub, invoice)
+    payload = _v1_replay_payload(intent, sub, invoice)
+    _stage_manual_outbox(w3_db, intent=intent, subscription_id=sub.id, payload=payload, org_id=org_id)
+    return intent, payload
+
+
+def _assert_replay_fails_without_outbox_side_effects(
+    w3_db: Session,
+    *,
+    sub,
+    invoice,
+    error_match: str,
+) -> None:
+    with pytest.raises(InvoiceWhatsappOutboxStagingError, match=error_match):
+        stage_invoice_whatsapp_delivery_intent(
+            w3_db,
+            invoice_id=invoice.id,
+            member_id=invoice.member_id,
+            subscription_id=sub.id,
+            send_invoice_on_whatsapp=True,
+        )
+    assert w3_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 1
+    assert w3_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
+
+
+def test_replay_outbox_organization_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    intent, org_id = _intent_fixture(w3_db, sub, invoice)
+    payload = _v1_replay_payload(intent, sub, invoice)
+    wrong_org = uuid4()
+    assert wrong_org != org_id
+    _stage_manual_outbox(
+        w3_db, intent=intent, subscription_id=sub.id, payload=payload, org_id=wrong_org
+    )
+    row = w3_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    assert row.organization_id == wrong_org
+    _assert_replay_fails_without_outbox_side_effects(
+        w3_db, sub=sub, invoice=invoice, error_match="organization_mismatch"
+    )
+    assert w3_db.execute(select(BusinessOutboxEvent)).scalar_one().organization_id == wrong_org
+
+
+def test_replay_outbox_business_system_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    _intent_with_valid_v1_outbox(w3_db, sub, invoice)
+    row = w3_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    row.business_system = "gms"
+    w3_db.flush()
+    _assert_replay_fails_without_outbox_side_effects(
+        w3_db, sub=sub, invoice=invoice, error_match="business_system_mismatch"
+    )
+    assert w3_db.execute(select(BusinessOutboxEvent)).scalar_one().business_system == "gms"
+
+
+def test_replay_outbox_aggregate_id_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    intent, _payload = _intent_with_valid_v1_outbox(w3_db, sub, invoice)
+    row = w3_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    row.aggregate_id = str(intent.id + 999)
+    w3_db.flush()
+    _assert_replay_fails_without_outbox_side_effects(
+        w3_db, sub=sub, invoice=invoice, error_match="aggregate_id_mismatch"
+    )
+    assert w3_db.execute(select(BusinessOutboxEvent)).scalar_one().aggregate_id == str(intent.id + 999)
+
+
+def test_replay_outbox_correlation_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    _intent_with_valid_v1_outbox(w3_db, sub, invoice)
+    row = w3_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    row.correlation_id = uuid4()
+    w3_db.flush()
+    _assert_replay_fails_without_outbox_side_effects(
+        w3_db, sub=sub, invoice=invoice, error_match="correlation_mismatch"
+    )
+    assert w3_db.execute(select(BusinessOutboxEvent)).scalar_one().correlation_id == row.correlation_id
+
+
+def test_replay_outbox_timezone_mismatch_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    _intent_with_valid_v1_outbox(w3_db, sub, invoice)
+    row = w3_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    row.organization_timezone = "UTC"
+    w3_db.flush()
+    _assert_replay_fails_without_outbox_side_effects(
+        w3_db, sub=sub, invoice=invoice, error_match="timezone_mismatch"
+    )
+    assert w3_db.execute(select(BusinessOutboxEvent)).scalar_one().organization_timezone == "UTC"
+
+
+def test_replay_valid_stored_envelope_preserves_occurred_at_and_payload(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    intent, before_payload = _intent_with_valid_v1_outbox(w3_db, sub, invoice)
+    row = w3_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    occurred_before = row.occurred_at
+    stage_invoice_whatsapp_delivery_intent(
+        w3_db,
+        invoice_id=invoice.id,
+        member_id=invoice.member_id,
+        subscription_id=sub.id,
+        send_invoice_on_whatsapp=True,
+    )
+    after_row = w3_db.execute(select(BusinessOutboxEvent)).scalar_one()
+    assert after_row.occurred_at == occurred_before
+    assert dict(after_row.payload) == before_payload
+    assert after_row.organization_id == intent.organization_id
+    assert w3_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 1
+    assert w3_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 1
 
 
 def test_replay_intent_id_mismatch_fails_closed(w3_db: Session) -> None:

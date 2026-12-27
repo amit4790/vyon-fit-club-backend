@@ -69,6 +69,41 @@ def _assert_replay_payload_matches_intent(
     return dict(payload)
 
 
+def _validate_existing_outbox_row_identity_for_replay(
+    row: BusinessOutboxEvent,
+    *,
+    intent: InvoiceWhatsappDeliveryIntent,
+    idempotency_key: str,
+    replay_payload: dict[str, Any],
+) -> datetime:
+    """Ensure the durable outbox row matches trusted envelope identity before reusing occurred_at."""
+    expected_event_id = outbox_event_id_for_idempotency_key(idempotency_key)
+    if row.event_id != expected_event_id:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_event_id_mismatch")
+    if row.event_type != BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED.value:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_event_type_mismatch")
+    if row.organization_id != intent.organization_id:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_organization_mismatch")
+    if row.business_system != BUSINESS_SYSTEM_VYON:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_business_system_mismatch")
+    if row.aggregate_type != AGGREGATE_TYPE_INTENT:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_aggregate_type_mismatch")
+    if row.aggregate_id != str(intent.id):
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_aggregate_id_mismatch")
+    if row.schema_version != SCHEMA_VERSION:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_schema_version_mismatch")
+    expected_correlation_id = outbox_event_id_for_idempotency_key(idempotency_key)
+    if row.correlation_id != expected_correlation_id:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_correlation_mismatch")
+    if row.organization_timezone != ORG_TIMEZONE:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_timezone_mismatch")
+    if row.occurred_at is None:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_occurred_at_missing")
+    if row.payload is None or dict(row.payload) != replay_payload:
+        raise InvoiceWhatsappOutboxStagingError("replay_outbox_payload_mismatch")
+    return row.occurred_at
+
+
 def _occurred_at_for_intent_outbox(
     intent: InvoiceWhatsappDeliveryIntent,
     *,
@@ -96,19 +131,22 @@ def stage_invoice_whatsapp_intent_outbox_event(
     existing_row = lookup_invoice_whatsapp_intent_outbox_event(session, idempotency_key)
 
     if replay_payload is not None:
+        if existing_row is None:
+            raise InvoiceWhatsappOutboxStagingError("replay_outbox_row_missing")
         payload = _assert_replay_payload_matches_intent(
             replay_payload,
             intent=intent,
             subscription_id=subscription_id,
         )
-        if existing_row is None:
-            raise InvoiceWhatsappOutboxStagingError("replay_outbox_row_missing")
-        occurred = existing_row.occurred_at
-        organization_timezone = existing_row.organization_timezone or ORG_TIMEZONE
-        correlation_id = existing_row.correlation_id or outbox_event_id_for_idempotency_key(
-            idempotency_key
+        occurred = _validate_existing_outbox_row_identity_for_replay(
+            existing_row,
+            intent=intent,
+            idempotency_key=idempotency_key,
+            replay_payload=payload,
         )
-        aggregate_id = existing_row.aggregate_id
+        organization_timezone = ORG_TIMEZONE
+        correlation_id = outbox_event_id_for_idempotency_key(idempotency_key)
+        aggregate_id = str(intent.id)
     else:
         if intent.created_at is None:
             session.refresh(intent, attribute_names=["created_at"])
