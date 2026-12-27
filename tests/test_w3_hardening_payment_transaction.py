@@ -14,8 +14,10 @@ from app import app
 from core.config import settings
 from core.membership_lifecycle import ASSIGNMENT_INTENT_NEW
 from database import Base, get_db
+from business_outbox.event_types import BusinessEventType
 from models import BusinessOutboxEvent, InvoiceWhatsappDeliveryIntent
 from services.subscription_service import SubscriptionService
+from tests.invoice_pdf_test_stub import patch_render_invoice_pdf_to_tmp
 from tests.test_w2_invoice_whatsapp_payment_integration import (
     _TABLES,
     _auth_headers,
@@ -26,7 +28,7 @@ from tests.test_w2_invoice_whatsapp_payment_integration import (
 
 
 @pytest.fixture()
-def payment_db(monkeypatch: pytest.MonkeyPatch) -> Session:
+def payment_db(monkeypatch: pytest.MonkeyPatch, tmp_path) -> Session:
     monkeypatch.setenv("ENVIRONMENT", "development")
     monkeypatch.setattr(settings, "environment", "development")
     monkeypatch.setattr(settings, "jwt_secret_key", "w3-hardening-jwt-secret-key-minimum-32")
@@ -37,10 +39,7 @@ def payment_db(monkeypatch: pytest.MonkeyPatch) -> Session:
         lambda self, member_ids: None,
     )
     monkeypatch.setattr(SubscriptionService, "sync_expired_subscriptions", lambda self: None)
-    monkeypatch.setattr(
-        "services.invoice_service.InvoicePdfService.render_invoice_pdf",
-        lambda self, payload: "/tmp/w3-hardening-invoice.pdf",
-    )
+    patch_render_invoice_pdf_to_tmp(monkeypatch, tmp_path)
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -79,7 +78,7 @@ def _assign_sub(db: Session):
     )
 
 
-def test_capture_whatsapp_disabled_no_intent_or_outbox(client: TestClient, payment_db: Session) -> None:
+def test_capture_whatsapp_disabled_no_intent_only_w7_outbox(client: TestClient, payment_db: Session) -> None:
     sub, _ = _assign_sub(payment_db)
     res = client.post(
         f"/api/admin/subscriptions/{sub.id}/payment",
@@ -88,7 +87,22 @@ def test_capture_whatsapp_disabled_no_intent_or_outbox(client: TestClient, payme
     )
     assert res.status_code == 200
     assert payment_db.scalar(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)) == 0
-    assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 0
+    assert (
+        payment_db.scalar(
+            select(func.count())
+            .select_from(BusinessOutboxEvent)
+            .where(BusinessOutboxEvent.event_type == BusinessEventType.MEMBERSHIP_WELCOME_REQUESTED.value)
+        )
+        == 1
+    )
+    assert (
+        payment_db.scalar(
+            select(func.count())
+            .select_from(BusinessOutboxEvent)
+            .where(BusinessOutboxEvent.event_type == BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED.value)
+        )
+        == 0
+    )
 
 
 def test_capture_whatsapp_enabled_stages_intent_and_outbox(client: TestClient, payment_db: Session) -> None:
@@ -100,7 +114,7 @@ def test_capture_whatsapp_enabled_stages_intent_and_outbox(client: TestClient, p
     )
     assert res.status_code == 200
     assert payment_db.scalar(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)) == 1
-    assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 1
+    assert payment_db.scalar(select(func.count()).select_from(BusinessOutboxEvent)) == 2
 
 
 def test_failed_capture_after_pdf_rolls_back_before_staging(

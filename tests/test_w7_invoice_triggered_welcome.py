@@ -197,6 +197,25 @@ def test_duplicate_capture_does_not_duplicate_welcome(
     assert welcome_count == 1
 
 
+def test_w7_welcome_outbox_without_whatsapp_checkbox_does_not_stage_invoice_intent(
+    w7_inv_db: Session,
+    stub_pdf_render: None,
+) -> None:
+    from business_outbox.event_types import BusinessEventType
+
+    plan, member = _seed_plan_member(w7_inv_db)
+    sub, _ = _assign(w7_inv_db, member.id, plan.id)
+    _capture(w7_inv_db, sub.id, send_whatsapp=False)
+    welcome_count = w7_inv_db.execute(
+        select(func.count())
+        .select_from(BusinessOutboxEvent)
+        .where(BusinessOutboxEvent.event_type == BusinessEventType.MEMBERSHIP_WELCOME_REQUESTED.value)
+    ).scalar_one()
+    intent_count = w7_inv_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one()
+    assert welcome_count == 1
+    assert intent_count == 0
+
+
 def test_invoice_whatsapp_intent_still_stages_when_enabled(
     w7_inv_db: Session,
     stub_pdf_render: None,
