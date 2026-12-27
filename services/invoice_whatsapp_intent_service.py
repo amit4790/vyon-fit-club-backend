@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from core.config import settings
 from models.invoice import Invoice
 from models.invoice_whatsapp_delivery_intent import InvoiceWhatsappDeliveryIntent
+from models.member import Member
 from services.invoice_whatsapp_outbox_service import stage_invoice_whatsapp_intent_outbox_event
 from services.membership_message_classification import (
     MembershipMessageClassificationError,
@@ -119,6 +120,24 @@ def _validate_payment_context(
     return invoice.subscription_id
 
 
+def _member_phone_e164_for_staging(session: Session, member_id: int) -> str:
+    member = session.get(Member, member_id)
+    if member is None:
+        raise InvoiceWhatsappIntentError("member_not_found_for_intent")
+    raw = (member.mobile_number or "").strip()
+    if not raw.startswith("+"):
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if len(digits) == 10:
+            raw = f"+91{digits}"
+        elif len(digits) >= 11:
+            raw = f"+{digits}"
+        else:
+            raise InvoiceWhatsappIntentError("member_phone_invalid_for_intent")
+    if len(raw) < 8 or len(raw) > 16:
+        raise InvoiceWhatsappIntentError("member_phone_invalid_for_intent")
+    return raw
+
+
 def _finalize_staged_intent(
     session: Session,
     intent: InvoiceWhatsappDeliveryIntent,
@@ -128,10 +147,12 @@ def _finalize_staged_intent(
 ) -> InvoiceWhatsappDeliveryIntent:
     session.refresh(intent, attribute_names=["created_at"])
     authoritative_subscription_id = subscription_id
+    phone_e164 = _member_phone_e164_for_staging(session, intent.member_id)
     stage_invoice_whatsapp_intent_outbox_event(
         session,
         intent=intent,
         subscription_id=authoritative_subscription_id,
+        phone_e164=phone_e164,
         now=now,
     )
     return intent

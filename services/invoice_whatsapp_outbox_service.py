@@ -41,6 +41,7 @@ def stage_invoice_whatsapp_intent_outbox_event(
     *,
     intent: InvoiceWhatsappDeliveryIntent,
     subscription_id: int,
+    phone_e164: str,
     now: datetime | None = None,
 ) -> UUID:
     if intent.created_at is None:
@@ -51,8 +52,11 @@ def stage_invoice_whatsapp_intent_outbox_event(
         intent_id=intent.id,
         invoice_id=intent.invoice_id,
         subscription_id=subscription_id,
+        member_id=intent.member_id,
+        phone_e164=phone_e164,
         idempotency_key=idempotency_key,
         membership_message_class=intent.membership_message_class,
+        invoice_whatsapp_opt_in=True,
     )
     envelope = BusinessEventEnvelope(
         event_id=outbox_event_id_for_idempotency_key(idempotency_key),
