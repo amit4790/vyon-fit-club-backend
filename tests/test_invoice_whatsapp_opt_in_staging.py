@@ -283,10 +283,11 @@ def _stage_manual_outbox(
     subscription_id: int,
     payload: dict,
     org_id: UUID,
+    event_id: UUID | None = None,
 ) -> dict:
     from business_outbox.envelope import BusinessEventEnvelope, SCHEMA_VERSION
 
-    event_id = outbox_event_id_for_idempotency_key(intent.idempotency_key)
+    event_id = event_id or outbox_event_id_for_idempotency_key(intent.idempotency_key)
     envelope = BusinessEventEnvelope(
         event_id=event_id,
         event_type=BusinessEventType.INVOICE_WHATSAPP_INTENT_STAGED,
@@ -485,6 +486,49 @@ def test_replay_outbox_event_type_mismatch_fails_closed(w3_db: Session) -> None:
         w3_db.execute(select(BusinessOutboxEvent)).scalar_one().event_type
         == "membership_welcome_projection_staged"
     )
+
+
+def test_replay_outbox_identity_lookup_ambiguous_fails_closed(w3_db: Session) -> None:
+    sub, invoice = _seed_invoice(w3_db)
+    intent, org_id = _intent_fixture(w3_db, sub, invoice)
+    payload = _v1_replay_payload(intent, sub, invoice)
+    deterministic_id = outbox_event_id_for_idempotency_key(intent.idempotency_key)
+    alt_id_a = uuid4()
+    alt_id_b = uuid4()
+    assert deterministic_id not in {alt_id_a, alt_id_b} and alt_id_a != alt_id_b
+    _stage_manual_outbox(
+        w3_db,
+        intent=intent,
+        subscription_id=sub.id,
+        payload=payload,
+        org_id=org_id,
+        event_id=alt_id_a,
+    )
+    _stage_manual_outbox(
+        w3_db,
+        intent=intent,
+        subscription_id=sub.id,
+        payload=payload,
+        org_id=org_id,
+        event_id=alt_id_b,
+    )
+    rows_before = w3_db.execute(select(BusinessOutboxEvent).order_by(BusinessOutboxEvent.id)).scalars().all()
+    snapshot = [(row.event_id, row.aggregate_id, dict(row.payload)) for row in rows_before]
+    assert len(snapshot) == 2
+
+    with pytest.raises(InvoiceWhatsappOutboxStagingError, match="identity_lookup_ambiguous"):
+        stage_invoice_whatsapp_delivery_intent(
+            w3_db,
+            invoice_id=invoice.id,
+            member_id=invoice.member_id,
+            subscription_id=sub.id,
+            send_invoice_on_whatsapp=True,
+        )
+
+    assert w3_db.execute(select(func.count()).select_from(InvoiceWhatsappDeliveryIntent)).scalar_one() == 1
+    assert w3_db.execute(select(func.count()).select_from(BusinessOutboxEvent)).scalar_one() == 2
+    rows_after = w3_db.execute(select(BusinessOutboxEvent).order_by(BusinessOutboxEvent.id)).scalars().all()
+    assert [(row.event_id, row.aggregate_id, dict(row.payload)) for row in rows_after] == snapshot
 
 
 def test_replay_outbox_event_id_mismatch_fails_closed(w3_db: Session) -> None:
